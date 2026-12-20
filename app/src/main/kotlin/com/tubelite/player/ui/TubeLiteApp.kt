@@ -29,7 +29,7 @@ import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -75,7 +75,8 @@ import com.tubelite.player.ui.components.MiniPlayerBar
 import com.tubelite.player.ui.history.WatchHistoryScreen
 import com.tubelite.player.ui.home.HomeFeedScreen
 import com.tubelite.player.ui.offline.OfflineDownloadsScreen
-import com.tubelite.player.ui.shorts.ShortsFeedScreen
+import com.tubelite.player.ui.tiktok.TikTokFeedScreen
+import com.tubelite.player.ui.vault.PrivateVaultBookmarks
 import com.tubelite.player.ui.vault.PrivateVaultScreen
 import com.tubelite.player.ui.watch.WatchVideoScreen
 import com.tubelite.player.youtube.YouTubeExtractorService
@@ -94,7 +95,7 @@ fun TubeLiteApp() {
 
     val tabs = listOf(
         TubeNavTab("Khám phá", Icons.Filled.Explore),
-        TubeNavTab("Shorts", Icons.Filled.SmartDisplay),
+        TubeNavTab("TikTok", Icons.Filled.MusicNote),
         TubeNavTab("Kênh", Icons.Filled.Favorite),
         TubeNavTab("Offline", Icons.Filled.DownloadDone),
         TubeNavTab("Lịch sử", Icons.Filled.History)
@@ -127,6 +128,7 @@ fun TubeLiteApp() {
 
     LaunchedEffect(Unit) {
         SmartWifiCacheManager.init(context)
+        PrivateVaultBookmarks.init(context)
         TubePlaybackService.ensureSessionConnected(context)
         OtaUpdateManager.autoCheckIfDue(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -395,11 +397,7 @@ fun TubeLiteApp() {
                     onOpenPrivateVault = { openPrivateVault() },
                     modifier = contentModifier
                 )
-                1 -> ShortsFeedScreen(
-                    onOpenFullWatch = {
-                        TubePlaybackService.pauseIfShortMode()
-                        openOnlineVideo(it)
-                    },
+                1 -> TikTokFeedScreen(
                     modifier = contentModifier
                 )
                 2 -> FavoriteChannelsScreen(

@@ -39,30 +39,46 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +87,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
@@ -78,6 +96,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,9 +106,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.tubelite.player.ui.theme.TubeCrimson
+import com.tubelite.player.ui.theme.TubeEmerald
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 
@@ -173,12 +195,18 @@ private tailrec fun Context.findVaultActivity(): Activity? = when (this) {
     else -> null
 }
 
+private enum class VaultTabMode {
+    CATEGORY_FEED,
+    PORNSTARS,
+    BOOKMARKS
+}
+
 /**
- * Native YouTube-style private video browser:
- * - Native search bar, category chips, and 16:9 video feed cards (zero history / zero ads)
- * - Tapping any video launches the full-screen TikTok/Shorts vertical swipe player with horizontal
- *   scrub-to-seek and live storyboard thumbnail preview
- * - Includes an optional discreet WebView fallback button if an ISP/network challenge requires it
+ * Passcode-protected Native Private Mode:
+ * - Automatic US DNS-over-HTTPS (1.1.1.1 / 8.8.8.8) bypassing ISP DNS blocks automatically
+ * - Passcode lock (create on first visit + change passcode anytime inside)
+ * - Pornstars directory tab + Online-only Video & Channel Bookmarks (ZERO video cache / ZERO watch history!)
+ * - Tapping any video launches the full-screen TikTok/Shorts vertical swipe ExoPlayer with horizontal thumb-scrub
  */
 @Composable
 fun PrivateVaultScreen(
@@ -188,86 +216,135 @@ fun PrivateVaultScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
+    val vaultImageLoader = remember(context) { VaultNetworkClient.getNoDiskImageLoader(context) }
 
+    var isUnlocked by remember { mutableStateOf(false) }
+    var showChangePinDialog by remember { mutableStateOf(false) }
+
+    val bookmarkedVideos by PrivateVaultBookmarks.bookmarkedVideos.collectAsState()
+    val bookmarkedChannels by PrivateVaultBookmarks.bookmarkedChannels.collectAsState()
+
+    var tabMode by remember { mutableStateOf(VaultTabMode.CATEGORY_FEED) }
     var selectedCategory by remember { mutableStateOf(PrivateHubExtractor.categories.first()) }
+    var activeChannel by remember { mutableStateOf<VaultChannelBookmark?>(null) }
+
     var searchQuery by remember { mutableStateOf("") }
     var activeSearchTerm by remember { mutableStateOf<String?>(null) }
     var videos by remember { mutableStateOf<List<VaultVideoItem>>(emptyList()) }
+    var pornstars by remember { mutableStateOf<List<VaultPornstarItem>>(emptyList()) }
     var currentPage by remember { mutableIntStateOf(1) }
-    var isLoading by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(false) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    // Non-null index launches the vertical TikTok/Shorts swipe player starting at that video!
+    // Non-null launches the TikTok/Shorts vertical swipe player on that exact video list + index!
+    var activeSwipeList by remember { mutableStateOf<List<VaultVideoItem>>(emptyList()) }
     var activeSwipeIndex by remember { mutableStateOf<Int?>(null) }
     var useWebFallback by remember { mutableStateOf(false) }
 
-    fun loadPage(page: Int, append: Boolean) {
-        scope.launch {
-            if (append) isLoadingMore = true else {
-                isLoading = true
-                errorMsg = null
-            }
-            val term = activeSearchTerm
-            val res = if (!term.isNullOrBlank()) {
-                PrivateHubExtractor.searchVideos(term, page)
-            } else {
-                PrivateHubExtractor.loadCategoryFeed(selectedCategory, page)
-            }
-            res.onSuccess { fetched ->
-                currentPage = page
-                if (append) {
-                    val existing = videos.map { it.viewkey }.toHashSet()
-                    videos = videos + fetched.filter { existing.add(it.viewkey) }
-                } else {
-                    videos = fetched
-                    if (fetched.isEmpty()) {
-                        errorMsg = "Không tải được danh sách video (nếu nhà mạng chặn DNS, hãy bật VPN trong AdShield hoặc dùng chế độ Web)."
-                    }
-                }
-            }.onFailure { err ->
-                if (!append) {
-                    errorMsg = "${err.message ?: "Lỗi kết nối"} — nếu bị nhà mạng chặn DNS, hãy bật VPN trong AdShield."
-                }
-            }
-            isLoading = false
-            isLoadingMore = false
-        }
-    }
-
-    LaunchedEffect(selectedCategory, activeSearchTerm) {
-        loadPage(page = 1, append = false)
+    LaunchedEffect(Unit) {
+        PrivateVaultBookmarks.init(context)
     }
 
     DisposableEffect(Unit) {
         onDispose {
             StoryboardThumbLoader.clearMemory()
+            VaultNetworkClient.clearEphemeralMemory()
+        }
+    }
+
+    if (!isUnlocked) {
+        VaultPasscodeGateScreen(
+            onUnlocked = { isUnlocked = true },
+            onCancel = onExitAndWipe,
+            modifier = modifier
+        )
+        return
+    }
+
+    fun loadFeedPage(page: Int, append: Boolean) {
+        scope.launch {
+            if (append) isLoadingMore = true else {
+                isLoading = true
+                errorMsg = null
+            }
+
+            if (tabMode == VaultTabMode.PORNSTARS && activeChannel == null && activeSearchTerm.isNullOrBlank()) {
+                val res = PrivateHubExtractor.loadPornstars(page)
+                res.onSuccess { fetched ->
+                    currentPage = page
+                    if (append) {
+                        val existing = pornstars.map { it.profilePath }.toHashSet()
+                        pornstars = pornstars + fetched.filter { existing.add(it.profilePath) }
+                    } else {
+                        pornstars = fetched
+                        if (fetched.isEmpty()) errorMsg = "Không tải được danh sách Pornstars."
+                    }
+                }.onFailure { err ->
+                    if (!append) errorMsg = err.message ?: "Lỗi kết nối qua US DNS 1.1.1.1."
+                }
+            } else {
+                val term = activeSearchTerm
+                val ch = activeChannel
+                val res = when {
+                    !term.isNullOrBlank() -> PrivateHubExtractor.searchVideos(term, page)
+                    ch != null -> PrivateHubExtractor.loadChannelVideos(ch.profilePath, page)
+                    else -> PrivateHubExtractor.loadCategoryFeed(selectedCategory, page)
+                }
+                res.onSuccess { fetched ->
+                    currentPage = page
+                    if (append) {
+                        val existing = videos.map { it.viewkey }.toHashSet()
+                        videos = videos + fetched.filter { existing.add(it.viewkey) }
+                    } else {
+                        videos = fetched
+                        if (fetched.isEmpty()) {
+                            errorMsg = "Không tải được danh sách video. Hãy thử tải lại hoặc mở chế độ Web."
+                        }
+                    }
+                }.onFailure { err ->
+                    if (!append) errorMsg = err.message ?: "Lỗi kết nối qua US DNS 1.1.1.1."
+                }
+            }
+
+            isLoading = false
+            isLoadingMore = false
+        }
+    }
+
+    LaunchedEffect(isUnlocked, tabMode, selectedCategory, activeSearchTerm, activeChannel) {
+        if (isUnlocked && tabMode != VaultTabMode.BOOKMARKS) {
+            loadFeedPage(page = 1, append = false)
         }
     }
 
     if (useWebFallback) {
         PrivateWebFallbackView(
             onBackToNative = { useWebFallback = false },
-            onExitAndWipe = onExitAndWipe,
+            onExitAndWipe = {
+                VaultNetworkClient.clearEphemeralMemory()
+                onExitAndWipe()
+            },
             modifier = modifier
         )
         return
     }
 
     val swipeIdx = activeSwipeIndex
-    if (swipeIdx != null && videos.isNotEmpty()) {
+    if (swipeIdx != null && activeSwipeList.isNotEmpty()) {
         PrivateSwipePlayerScreen(
-            videos = videos,
+            videos = activeSwipeList,
             initialIndex = swipeIdx,
             onRequestMore = {
-                if (!isLoadingMore) {
-                    loadPage(page = currentPage + 1, append = true)
+                if (!isLoadingMore && tabMode != VaultTabMode.BOOKMARKS) {
+                    loadFeedPage(page = currentPage + 1, append = true)
                 }
             },
             onBackToFeed = { activeSwipeIndex = null },
             onExitAndWipe = {
                 activeSwipeIndex = null
                 StoryboardThumbLoader.clearMemory()
+                VaultNetworkClient.clearEphemeralMemory()
                 onExitAndWipe()
             },
             modifier = modifier
@@ -276,12 +353,17 @@ fun PrivateVaultScreen(
     }
 
     BackHandler {
-        if (activeSearchTerm != null) {
-            activeSearchTerm = null
-            searchQuery = ""
-        } else {
-            StoryboardThumbLoader.clearMemory()
-            onExitAndWipe()
+        when {
+            activeChannel != null -> activeChannel = null
+            activeSearchTerm != null -> {
+                activeSearchTerm = null
+                searchQuery = ""
+            }
+            else -> {
+                StoryboardThumbLoader.clearMemory()
+                VaultNetworkClient.clearEphemeralMemory()
+                onExitAndWipe()
+            }
         }
     }
 
@@ -290,7 +372,7 @@ fun PrivateVaultScreen(
             .fillMaxSize()
             .background(Color(0xFF0E0E0E))
     ) {
-        // Slim top search + Web fallback + Hide & Wipe bar
+        // Slim top search + US DNS badge + Change PIN + Hide bar
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -300,7 +382,7 @@ fun PrivateVaultScreen(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(19.dp),
@@ -308,7 +390,7 @@ fun PrivateVaultScreen(
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     modifier = Modifier
                         .weight(1f)
-                        .height(38.dp)
+                        .height(36.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -321,7 +403,7 @@ fun PrivateVaultScreen(
                             imageVector = Icons.Filled.Search,
                             contentDescription = null,
                             tint = Color.White.copy(alpha = 0.7f),
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                         Box(
                             modifier = Modifier.weight(1f),
@@ -329,9 +411,9 @@ fun PrivateVaultScreen(
                         ) {
                             if (searchQuery.isEmpty()) {
                                 Text(
-                                    text = "Tìm kiếm ẩn danh...",
+                                    text = "Tìm video / pornstar...",
                                     color = Color.White.copy(alpha = 0.55f),
-                                    fontSize = 13.sp,
+                                    fontSize = 12.5.sp,
                                     maxLines = 1
                                 )
                             }
@@ -348,6 +430,8 @@ fun PrivateVaultScreen(
                                 keyboardActions = KeyboardActions(
                                     onSearch = {
                                         if (searchQuery.isNotBlank()) {
+                                            activeChannel = null
+                                            tabMode = VaultTabMode.CATEGORY_FEED
                                             activeSearchTerm = searchQuery.trim()
                                             focusManager.clearFocus()
                                         }
@@ -374,20 +458,33 @@ fun PrivateVaultScreen(
                 }
 
                 IconButton(
+                    onClick = { showChangePinDialog = true },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Key,
+                        contentDescription = "Đổi mã PIN",
+                        tint = Color.White.copy(alpha = 0.8f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                IconButton(
                     onClick = { useWebFallback = true },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Language,
-                        contentDescription = "Chế độ Web dự phòng",
+                        contentDescription = "Chế độ Web",
                         tint = Color.White.copy(alpha = 0.75f),
-                        modifier = Modifier.size(19.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
 
                 Surface(
                     onClick = {
                         StoryboardThumbLoader.clearMemory()
+                        VaultNetworkClient.clearEphemeralMemory()
                         onExitAndWipe()
                     },
                     shape = RoundedCornerShape(14.dp),
@@ -396,48 +493,140 @@ fun PrivateVaultScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.VisibilityOff,
                             contentDescription = "Ẩn ngay",
                             tint = Color.White,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(13.dp)
                         )
                         Text(
                             text = "Ẩn",
                             color = Color.White,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
             }
 
-            // Compact 30dp category chips
+            // Compact US DoH active status strip (confirms zero cache / zero history + automatic US DNS)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Dns,
+                    contentDescription = null,
+                    tint = TubeEmerald,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "US DNS (1.1.1.1 DoH) · Không lưu cache & lịch sử",
+                    color = TubeEmerald,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            // Category chips: Featured, Pornstars, Bookmarks, Most Viewed, Top Rated, Asian, Japanese, Vietnamese
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(PrivateHubExtractor.categories, key = { it.id }) { cat ->
-                    val selected = activeSearchTerm == null && selectedCategory.id == cat.id
-                    Surface(
+                item(key = "tab_pornstars") {
+                    val selected = activeSearchTerm == null && activeChannel == null && tabMode == VaultTabMode.PORNSTARS
+                    VaultChip(
+                        label = "Pornstars",
+                        selected = selected,
                         onClick = {
                             activeSearchTerm = null
+                            activeChannel = null
                             searchQuery = ""
+                            tabMode = VaultTabMode.PORNSTARS
+                        }
+                    )
+                }
+                item(key = "tab_bookmarks") {
+                    val totalSaved = bookmarkedVideos.size + bookmarkedChannels.size
+                    val selected = activeSearchTerm == null && activeChannel == null && tabMode == VaultTabMode.BOOKMARKS
+                    VaultChip(
+                        label = if (totalSaved > 0) "Đã lưu ($totalSaved)" else "Đã lưu",
+                        selected = selected,
+                        onClick = {
+                            activeSearchTerm = null
+                            activeChannel = null
+                            searchQuery = ""
+                            tabMode = VaultTabMode.BOOKMARKS
+                        }
+                    )
+                }
+                items(PrivateHubExtractor.categories, key = { it.id }) { cat ->
+                    val selected = activeSearchTerm == null && activeChannel == null &&
+                        tabMode == VaultTabMode.CATEGORY_FEED && selectedCategory.id == cat.id
+                    VaultChip(
+                        label = cat.label,
+                        selected = selected,
+                        onClick = {
+                            activeSearchTerm = null
+                            activeChannel = null
+                            searchQuery = ""
+                            tabMode = VaultTabMode.CATEGORY_FEED
                             selectedCategory = cat
-                        },
-                        shape = RoundedCornerShape(15.dp),
-                        color = if (selected) Color(0xFFFF9000) else Color(0xFF1F1F1F),
-                        modifier = Modifier.height(30.dp)
+                        }
+                    )
+                }
+            }
+
+            // Active Channel / Pornstar header strip when browsing a specific star or channel
+            activeChannel?.let { ch ->
+                val isSaved = bookmarkedChannels.any { it.profilePath == ch.profilePath }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF1F1F1F),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 11.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            IconButton(
+                                onClick = { activeChannel = null },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Quay lại",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Text(
+                                text = ch.name,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            onClick = { PrivateVaultBookmarks.toggleChannelBookmark(ch) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSaved) TubeCrimson else Color(0xFFFF9000)
                         ) {
                             Text(
-                                text = cat.label,
-                                fontSize = 12.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) Color.Black else Color.White.copy(alpha = 0.9f),
-                                maxLines = 1
+                                text = if (isSaved) "Đã lưu kênh" else "+ Lưu kênh",
+                                color = if (isSaved) Color.White else Color.Black,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -445,7 +634,124 @@ fun PrivateVaultScreen(
             }
         }
 
+        // Body content
         when {
+            tabMode == VaultTabMode.BOOKMARKS && activeChannel == null && activeSearchTerm.isNullOrBlank() -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (bookmarkedChannels.isNotEmpty()) {
+                        item(key = "saved_channels_header") {
+                            Text(
+                                text = "Kênh & Pornstar đã lưu (${bookmarkedChannels.size})",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
+                        item(key = "saved_channels_row") {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(bookmarkedChannels, key = { it.profilePath }) { ch ->
+                                    Surface(
+                                        onClick = { activeChannel = ch },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFF1C1C1C),
+                                        modifier = Modifier.width(116.dp)
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier.padding(8.dp)
+                                        ) {
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                AsyncImage(
+                                                    model = ch.avatarUrl,
+                                                    imageLoader = vaultImageLoader,
+                                                    contentDescription = ch.name,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier
+                                                        .size(56.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.DarkGray)
+                                                        .align(Alignment.Center)
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Filled.Close,
+                                                    contentDescription = "Xóa kênh",
+                                                    tint = Color.White.copy(alpha = 0.75f),
+                                                    modifier = Modifier
+                                                        .size(16.dp)
+                                                        .align(Alignment.TopEnd)
+                                                        .clickable { PrivateVaultBookmarks.removeChannelBookmark(ch.profilePath) }
+                                                )
+                                            }
+                                            Text(
+                                                text = ch.name,
+                                                color = Color.White,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "saved_videos_header") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Video đã đánh dấu (${bookmarkedVideos.size})",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            if (bookmarkedVideos.isNotEmpty() || bookmarkedChannels.isNotEmpty()) {
+                                TextButton(onClick = { PrivateVaultBookmarks.clearAllBookmarks() }) {
+                                    Text("Xóa hết", color = TubeCrimson, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (bookmarkedVideos.isEmpty() && bookmarkedChannels.isEmpty()) {
+                        item(key = "empty_bookmarks") {
+                            Text(
+                                text = "Chưa có video hoặc kênh nào được đánh dấu.\nBấm biểu tượng Lưu trên video hoặc Pornstar để xem lại online (không lưu cache hay lịch sử).",
+                                color = Color.White.copy(alpha = 0.65f),
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(28.dp)
+                            )
+                        }
+                    } else {
+                        itemsIndexed(bookmarkedVideos, key = { _, v -> v.viewkey }) { idx, item ->
+                            VaultVideoCard(
+                                item = item,
+                                imageLoader = vaultImageLoader,
+                                isBookmarked = true,
+                                onToggleBookmark = { PrivateVaultBookmarks.removeVideoBookmark(item.viewkey) },
+                                onClick = {
+                                    activeSwipeList = bookmarkedVideos
+                                    activeSwipeIndex = idx
+                                }
+                            )
+                        }
+                    }
+                }
+            }
             isLoading -> {
                 Box(
                     modifier = Modifier
@@ -453,7 +759,17 @@ fun PrivateVaultScreen(
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(color = Color(0xFFFF9000))
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(color = Color(0xFFFF9000))
+                        Text(
+                            text = "Đang tải qua US DNS (1.1.1.1)...",
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
             errorMsg != null -> {
@@ -475,13 +791,75 @@ fun PrivateVaultScreen(
                             textAlign = TextAlign.Center
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { loadPage(1, append = false) }) {
+                            OutlinedButton(onClick = { loadFeedPage(1, append = false) }) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Thử lại", color = Color.White)
                             }
                             OutlinedButton(onClick = { useWebFallback = true }) {
                                 Text("Mở bản Web", color = Color(0xFFFF9000))
+                            }
+                        }
+                    }
+                }
+            }
+            tabMode == VaultTabMode.PORNSTARS && activeChannel == null && activeSearchTerm.isNullOrBlank() -> {
+                val rows = pornstars.chunked(2)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(rows, key = { pair -> pair.joinToString("|") { it.profilePath } }) { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            pair.forEach { star ->
+                                val isSaved = bookmarkedChannels.any { it.profilePath == star.profilePath }
+                                PornstarGridCard(
+                                    star = star,
+                                    imageLoader = vaultImageLoader,
+                                    isSaved = isSaved,
+                                    onToggleSave = {
+                                        PrivateVaultBookmarks.toggleChannelBookmark(
+                                            VaultChannelBookmark(
+                                                profilePath = star.profilePath,
+                                                name = star.name,
+                                                avatarUrl = star.avatarUrl,
+                                                subtitle = star.videoCountText
+                                            )
+                                        )
+                                    },
+                                    onClick = {
+                                        activeChannel = VaultChannelBookmark(
+                                            profilePath = star.profilePath,
+                                            name = star.name,
+                                            avatarUrl = star.avatarUrl,
+                                            subtitle = star.videoCountText
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                    item(key = "more_stars_footer") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isLoadingMore) {
+                                CircularProgressIndicator(color = Color(0xFFFF9000), modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                            } else {
+                                OutlinedButton(onClick = { loadFeedPage(currentPage + 1, append = true) }) {
+                                    Text("Tải thêm Pornstars", color = Color.White)
+                                }
                             }
                         }
                     }
@@ -496,9 +874,16 @@ fun PrivateVaultScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     itemsIndexed(videos, key = { _, v -> v.viewkey }) { index, item ->
+                        val isSaved = bookmarkedVideos.any { it.viewkey == item.viewkey }
                         VaultVideoCard(
                             item = item,
-                            onClick = { activeSwipeIndex = index }
+                            imageLoader = vaultImageLoader,
+                            isBookmarked = isSaved,
+                            onToggleBookmark = { PrivateVaultBookmarks.toggleVideoBookmark(item) },
+                            onClick = {
+                                activeSwipeList = videos
+                                activeSwipeIndex = index
+                            }
                         )
                     }
 
@@ -516,7 +901,7 @@ fun PrivateVaultScreen(
                                     strokeWidth = 2.dp
                                 )
                             } else {
-                                OutlinedButton(onClick = { loadPage(currentPage + 1, append = true) }) {
+                                OutlinedButton(onClick = { loadFeedPage(currentPage + 1, append = true) }) {
                                     Text("Tải thêm video", color = Color.White)
                                 }
                             }
@@ -526,11 +911,149 @@ fun PrivateVaultScreen(
             }
         }
     }
+
+    if (showChangePinDialog) {
+        ChangePinDialog(
+            onDismiss = { showChangePinDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun VaultChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(15.dp),
+        color = if (selected) Color(0xFFFF9000) else Color(0xFF1F1F1F),
+        modifier = Modifier.height(30.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 11.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) Color.Black else Color.White.copy(alpha = 0.9f),
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun PornstarGridCard(
+    star: VaultPornstarItem,
+    imageLoader: ImageLoader,
+    isSaved: Boolean,
+    onToggleSave: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val ctx = LocalContext.current
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .aspectRatio(3f / 4f)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A1A1A))
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            AsyncImage(
+                model = ImageRequest.Builder(ctx)
+                    .data(star.avatarUrl)
+                    .size(360, 480)
+                    .build(),
+                imageLoader = imageLoader,
+                contentDescription = star.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(82.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
+                        )
+                    )
+            )
+            if (star.rankText.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color(0xFFFF9000),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                ) {
+                    Text(
+                        text = star.rankText,
+                        color = Color.Black,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Surface(
+                onClick = onToggleSave,
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(30.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (isSaved) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                        contentDescription = "Lưu Pornstar",
+                        tint = if (isSaved) TubeCrimson else Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = star.name,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (star.videoCountText.isNotEmpty()) {
+                    Text(
+                        text = star.videoCountText,
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 11.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun VaultVideoCard(
     item: VaultVideoItem,
+    imageLoader: ImageLoader,
+    isBookmarked: Boolean,
+    onToggleBookmark: () -> Unit,
     onClick: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -553,10 +1076,29 @@ private fun VaultVideoCard(
                         .data(item.thumbnailUrl)
                         .size(640, 360)
                         .build(),
+                    imageLoader = imageLoader,
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+                Surface(
+                    onClick = onToggleBookmark,
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .size(32.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                            contentDescription = "Đánh dấu video",
+                            tint = if (isBookmarked) Color(0xFFFF9000) else Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
                 if (item.durationText.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
@@ -602,6 +1144,221 @@ private fun VaultVideoCard(
             }
         }
     }
+}
+
+@Composable
+private fun VaultPasscodeGateScreen(
+    onUnlocked: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val hasExistingPin = remember { VaultPasscodeManager.hasPasscode(context) }
+
+    var firstSetupPin by remember { mutableStateOf<String?>(null) }
+    var enteredPin by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    BackHandler { onCancel() }
+
+    fun submitDigit(d: String) {
+        if (enteredPin.length >= 4) return
+        errorText = null
+        val updated = enteredPin + d
+        enteredPin = updated
+
+        if (updated.length == 4) {
+            if (hasExistingPin) {
+                if (VaultPasscodeManager.verifyPasscode(context, updated)) {
+                    onUnlocked()
+                } else {
+                    errorText = "Mã PIN không đúng, vui lòng thử lại."
+                    enteredPin = ""
+                }
+            } else {
+                val first = firstSetupPin
+                if (first == null) {
+                    firstSetupPin = updated
+                    enteredPin = ""
+                } else if (first == updated) {
+                    VaultPasscodeManager.setPasscode(context, updated)
+                    onUnlocked()
+                } else {
+                    errorText = "Mã PIN xác nhận không khớp, hãy nhập lại từ đầu."
+                    firstSetupPin = null
+                    enteredPin = ""
+                }
+            }
+        }
+    }
+
+    val headline = when {
+        hasExistingPin -> "Xác thực mã PIN"
+        firstSetupPin == null -> "Tạo mã PIN riêng tư (4 số)"
+        else -> "Nhập lại mã PIN để xác nhận"
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF0E0E0E))
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Lock,
+            contentDescription = null,
+            tint = Color(0xFFFF9000),
+            modifier = Modifier.size(44.dp)
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+            text = headline,
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(18.dp))
+
+        // 4 PIN dots
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            repeat(4) { idx ->
+                val filled = idx < enteredPin.length
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(if (filled) Color(0xFFFF9000) else Color.White.copy(alpha = 0.22f))
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = errorText ?: " ",
+            color = TubeCrimson,
+            style = MaterialTheme.typography.bodySmall,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        val rows = listOf(
+            listOf("1", "2", "3"),
+            listOf("4", "5", "6"),
+            listOf("7", "8", "9"),
+            listOf("Hủy", "0", "DEL")
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            rows.forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                    row.forEach { key ->
+                        Surface(
+                            onClick = {
+                                when (key) {
+                                    "Hủy" -> onCancel()
+                                    "DEL" -> if (enteredPin.isNotEmpty()) enteredPin = enteredPin.dropLast(1)
+                                    else -> submitDigit(key)
+                                }
+                            },
+                            shape = CircleShape,
+                            color = Color(0xFF1F1F1F),
+                            modifier = Modifier.size(66.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                when (key) {
+                                    "DEL" -> Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Backspace,
+                                        contentDescription = "Xóa",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    "Hủy" -> Text(
+                                        text = "Hủy",
+                                        color = Color.White.copy(alpha = 0.75f),
+                                        fontSize = 13.sp
+                                    )
+                                    else -> Text(
+                                        text = key,
+                                        color = Color.White,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangePinDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var currentPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Đổi mã PIN riêng tư") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = currentPin,
+                    onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) currentPin = it },
+                    label = { Text("Mã PIN hiện tại (4 số)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) newPin = it },
+                    label = { Text("Mã PIN mới (4 số)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) confirmPin = it },
+                    label = { Text("Xác nhận mã PIN mới") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                statusMsg?.let {
+                    Text(it, color = TubeCrimson, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when {
+                        newPin.length != 4 -> statusMsg = "Mã PIN mới phải gồm đúng 4 chữ số."
+                        newPin != confirmPin -> statusMsg = "Mã PIN xác nhận không khớp."
+                        !VaultPasscodeManager.changePasscode(context, currentPin, newPin) ->
+                            statusMsg = "Mã PIN hiện tại không đúng."
+                        else -> onDismiss()
+                    }
+                }
+            ) {
+                Text("Lưu PIN mới")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Hủy") }
+        }
+    )
 }
 
 @SuppressLint("SetJavaScriptEnabled")

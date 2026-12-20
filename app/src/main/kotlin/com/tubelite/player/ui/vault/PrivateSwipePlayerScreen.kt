@@ -32,6 +32,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -51,6 +55,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -129,9 +134,13 @@ fun PrivateSwipePlayerScreen(
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findSwipeActivity() }
+    val vaultImageLoader = remember(context) { VaultNetworkClient.getNoDiskImageLoader(context) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx().coerceAtLeast(320f) }
+
+    val bookmarkedVideos by PrivateVaultBookmarks.bookmarkedVideos.collectAsState()
+    val bookmarkedChannels by PrivateVaultBookmarks.bookmarkedChannels.collectAsState()
 
     val safeInitial = initialIndex.coerceIn(0, (videos.size - 1).coerceAtLeast(0))
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { videos.size })
@@ -181,7 +190,8 @@ fun PrivateSwipePlayerScreen(
 
     fun loadStreamIntoPlayer(stream: VaultQualityStream, startPosMs: Long = 0L) {
         playerError = null
-        val httpFactory = OkHttpDataSource.Factory(YouTubeExtractorService.downloader.client)
+        // Stream directly over US DoH (1.1.1.1 / 8.8.8.8) with zero disk cache!
+        val httpFactory = OkHttpDataSource.Factory(VaultNetworkClient.client)
             .setUserAgent(PrivateHubExtractor.USER_AGENT)
             .setDefaultRequestProperties(mapOf("Referer" to PrivateHubExtractor.REFERER))
 
@@ -250,6 +260,7 @@ fun PrivateSwipePlayerScreen(
             privatePlayer.stop()
             privatePlayer.release()
             StoryboardThumbLoader.clearMemory()
+            VaultNetworkClient.clearEphemeralMemory()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.let { act ->
                 WindowCompat.getInsetsController(act.window, act.window.decorView)
@@ -420,12 +431,13 @@ fun PrivateSwipePlayerScreen(
                         }
                     }
             ) {
-                // Background thumbnail while loading / during vertical swipe
+                // Background thumbnail loaded via US DoH with disk cache DISABLED
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(details?.thumbnailUrl ?: item.thumbnailUrl)
                         .size(720, 480)
                         .build(),
+                    imageLoader = vaultImageLoader,
                     contentDescription = item.title,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
@@ -575,6 +587,7 @@ fun PrivateSwipePlayerScreen(
                                 } else {
                                     AsyncImage(
                                         model = details?.thumbnailUrl ?: item.thumbnailUrl,
+                                        imageLoader = vaultImageLoader,
                                         contentDescription = null,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
@@ -644,16 +657,52 @@ fun PrivateSwipePlayerScreen(
                     }
                 }
 
-                // Right-side vertical TikTok/Shorts action rail
+                // Right-side vertical TikTok/Shorts action rail (with online-only video & channel bookmarks!)
                 if (isCurrentPage) {
                     val activeQualityLabel = details?.qualities?.getOrNull(selectedQualityIdx)?.label ?: "HD"
+                    val isVideoSaved = bookmarkedVideos.any { it.viewkey == item.viewkey }
+                    val chPath = (details?.uploaderProfilePath?.ifBlank { item.uploaderProfilePath } ?: item.uploaderProfilePath)
+                    val chName = (details?.uploaderName?.ifBlank { item.uploaderName } ?: item.uploaderName)
+                    val isChannelSaved = chPath.isNotBlank() && bookmarkedChannels.any { it.profilePath == chPath }
+
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(end = 10.dp, bottom = 78.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(11.dp)
                     ) {
+                        VaultRailButton(
+                            icon = if (isVideoSaved) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                            label = if (isVideoSaved) "Đã lưu" else "Lưu",
+                            tint = if (isVideoSaved) Color(0xFFFF9000) else Color.White,
+                            onClick = {
+                                PrivateVaultBookmarks.toggleVideoBookmark(
+                                    item.copy(
+                                        title = details?.title ?: item.title,
+                                        thumbnailUrl = details?.thumbnailUrl ?: item.thumbnailUrl,
+                                        uploaderName = chName,
+                                        uploaderProfilePath = chPath
+                                    )
+                                )
+                            }
+                        )
+                        if (chPath.isNotBlank()) {
+                            VaultRailButton(
+                                icon = if (isChannelSaved) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                label = if (isChannelSaved) "Đã thích" else "Kênh",
+                                tint = if (isChannelSaved) TubeCrimson else Color.White,
+                                onClick = {
+                                    PrivateVaultBookmarks.toggleChannelBookmark(
+                                        VaultChannelBookmark(
+                                            profilePath = chPath,
+                                            name = chName.ifBlank { chPath.substringAfterLast('/') },
+                                            avatarUrl = details?.thumbnailUrl ?: item.thumbnailUrl
+                                        )
+                                    )
+                                }
+                            )
+                        }
                         if (details != null && details.qualities.isNotEmpty()) {
                             VaultRailButton(
                                 icon = Icons.Filled.HighQuality,
@@ -807,6 +856,7 @@ fun PrivateSwipePlayerScreen(
 private fun VaultRailButton(
     icon: ImageVector,
     label: String,
+    tint: Color = Color.White,
     onClick: () -> Unit
 ) {
     Column(
@@ -823,7 +873,7 @@ private fun VaultRailButton(
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
-                    tint = Color.White,
+                    tint = tint,
                     modifier = Modifier.size(20.dp)
                 )
             }

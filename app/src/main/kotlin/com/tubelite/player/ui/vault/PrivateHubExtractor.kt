@@ -3,7 +3,6 @@ package com.tubelite.player.ui.vault
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
-import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -24,7 +23,16 @@ data class VaultVideoItem(
     val thumbnailUrl: String,
     val durationText: String,
     val viewsText: String,
-    val uploaderName: String = ""
+    val uploaderName: String = "",
+    val uploaderProfilePath: String = ""
+)
+
+data class VaultPornstarItem(
+    val profilePath: String,
+    val name: String,
+    val avatarUrl: String,
+    val videoCountText: String,
+    val rankText: String = ""
 )
 
 data class VaultQualityStream(
@@ -46,6 +54,7 @@ data class VaultPlaybackDetails(
     val viewkey: String,
     val title: String,
     val uploaderName: String,
+    val uploaderProfilePath: String,
     val durationSeconds: Long,
     val thumbnailUrl: String,
     val qualities: List<VaultQualityStream>,
@@ -102,6 +111,37 @@ object PrivateHubExtractor {
             }
         }
 
+    suspend fun loadPornstars(page: Int = 1): Result<List<VaultPornstarItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "https://www.pornhub.com/pornstars?o=t&page=$page"
+                val html = fetchText(url)
+                parsePornstarsHtml(html)
+            }
+        }
+
+    suspend fun loadChannelVideos(profilePath: String, page: Int = 1): Result<List<VaultVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val cleanPath = profilePath.trim().trimEnd('/')
+                val normalized = if (cleanPath.startsWith("http")) {
+                    cleanPath
+                } else {
+                    val base = if (cleanPath.startsWith("/")) cleanPath else "/$cleanPath"
+                    val withVideos = if (base.endsWith("/videos")) base else "$base/videos"
+                    "https://www.pornhub.com$withVideos"
+                }
+                val sep = if (normalized.contains("?")) "&" else "?"
+                val html = fetchText("$normalized${sep}page=$page")
+                val primary = parseListingHtml(html)
+                if (primary.isNotEmpty() || cleanPath.startsWith("http")) return@runCatching primary
+
+                // Fallback to profile root if `/videos` tab isn't present on that profile type
+                val rootPath = if (cleanPath.startsWith("/")) cleanPath else "/$cleanPath"
+                parseListingHtml(fetchText("https://www.pornhub.com$rootPath?page=$page"))
+            }
+        }
+
     suspend fun extractPlaybackDetails(item: VaultVideoItem): Result<VaultPlaybackDetails> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -127,12 +167,13 @@ object PrivateHubExtractor {
                     .filterNot { it.viewkey == item.viewkey }
                     .take(15)
 
-                val uploader = extractUploaderFromWatchHtml(html).ifBlank { item.uploaderName }
+                val (uploader, uploaderPath) = extractUploaderInfoFromWatchHtml(html)
 
                 VaultPlaybackDetails(
                     viewkey = item.viewkey,
                     title = title,
-                    uploaderName = uploader,
+                    uploaderName = uploader.ifBlank { item.uploaderName },
+                    uploaderProfilePath = uploaderPath.ifBlank { item.uploaderProfilePath },
                     durationSeconds = durationSec,
                     thumbnailUrl = imageUrl,
                     qualities = qualities,
@@ -222,7 +263,7 @@ object PrivateHubExtractor {
             .header("Cookie", COOKIE_HEADER)
             .build()
 
-        YouTubeExtractorService.downloader.client.newCall(req).execute().use { resp ->
+        VaultNetworkClient.client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}")
             }
@@ -282,10 +323,12 @@ object PrivateHubExtractor {
                 Regex("""class=["'][^"']*views[^"']*["'][^>]*>.*?<var[^>]*>([^<]+)</var>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
             )?.trim().orEmpty()
 
-            val uploader = extractFirstMatch(
-                block,
-                Regex("""class=["'][^"']*usernameWrap[^"']*["'][^>]*>.*?<a[^>]*>([^<]+)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-            )?.let { decodeHtmlEntities(it) }?.trim().orEmpty()
+            val uploaderMatch = Regex(
+                """class=["'][^"']*usernameWrap[^"']*["'][^>]*>.*?<a[^>]*href=["']([^"']+)["'][^>]*>([^<]+)</a>""",
+                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+            ).find(block)
+            val uploaderPath = uploaderMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val uploader = uploaderMatch?.groupValues?.getOrNull(2)?.let { decodeHtmlEntities(it) }?.trim().orEmpty()
 
             result.add(
                 VaultVideoItem(
@@ -294,7 +337,8 @@ object PrivateHubExtractor {
                     thumbnailUrl = thumb,
                     durationText = duration,
                     viewsText = if (views.isNotEmpty()) "$views lượt xem" else "",
-                    uploaderName = uploader
+                    uploaderName = uploader,
+                    uploaderProfilePath = uploaderPath
                 )
             )
         }
@@ -374,11 +418,76 @@ object PrivateHubExtractor {
         return sheetUrl to tileIndex
     }
 
-    private fun extractUploaderFromWatchHtml(html: String): String {
-        return extractFirstMatch(
-            html,
-            Regex("""class=["'][^"']*usernameBadgesWrapper[^"']*["'][^>]*>.*?<a[^>]*>([^<]+)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        )?.let { decodeHtmlEntities(it) }?.trim().orEmpty()
+    /**
+     * Parses Pornstar cards from `/pornstars` HTML listing pages.
+     */
+    fun parsePornstarsHtml(html: String): List<VaultPornstarItem> {
+        if (html.isBlank()) return emptyList()
+        val result = ArrayList<VaultPornstarItem>()
+        val seenPaths = HashSet<String>()
+
+        val linkRegex = Regex("""href=["'](/(?:pornstar|model)/[a-zA-Z0-9_-]+)["']""")
+        val matches = linkRegex.findAll(html).toList()
+
+        for (idx in matches.indices) {
+            val m = matches[idx]
+            val path = m.groupValues[1]
+            if (!seenPaths.add(path)) continue
+
+            val start = (m.range.first - 600).coerceAtLeast(0)
+            val end = minOf(html.length, m.range.last + 1800)
+            val block = html.substring(start, end)
+
+            val name = extractFirstMatch(
+                block,
+                Regex("""class=["'][^"']*pornStarName[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE),
+                Regex("""class=["'][^"']*title[^"']*["'][^>]*>.*?<a[^>]*href=["']$path["'][^>]*>([^<]+)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)),
+                Regex("""<a[^>]*href=["']$path["'][^>]*title=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+                Regex("""<img[^>]*alt=["']([^"']{2,60})["']""", RegexOption.IGNORE_CASE)
+            )?.let { decodeHtmlEntities(it) }?.trim()
+                ?: path.substringAfterLast('/').replace('-', ' ').replaceFirstChar { it.uppercase() }
+
+            val avatar = extractFirstMatch(
+                block,
+                Regex("""data-thumb_url=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE),
+                Regex("""data-src=["'](https?://[^"']+\.(?:jpg|jpeg|webp)[^"']*)["']""", RegexOption.IGNORE_CASE),
+                Regex("""<img[^>]*src=["'](https?://[^"']+\.(?:jpg|jpeg|webp)[^"']*)["']""", RegexOption.IGNORE_CASE)
+            )?.let { decodeHtmlEntities(it) }.orEmpty()
+
+            if (avatar.isBlank()) continue
+
+            val videosCount = extractFirstMatch(
+                block,
+                Regex("""class=["'][^"']*videosNumber[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE),
+                Regex("""(\d+\s+Videos)""", RegexOption.IGNORE_CASE)
+            )?.trim().orEmpty()
+
+            val rank = extractFirstMatch(
+                block,
+                Regex("""class=["'][^"']*rank_number[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
+            )?.trim().orEmpty()
+
+            result.add(
+                VaultPornstarItem(
+                    profilePath = path,
+                    name = name,
+                    avatarUrl = avatar,
+                    videoCountText = videosCount,
+                    rankText = if (rank.isNotEmpty()) "#$rank" else ""
+                )
+            )
+        }
+        return result
+    }
+
+    private fun extractUploaderInfoFromWatchHtml(html: String): Pair<String, String> {
+        val m = Regex(
+            """class=["'][^"']*usernameBadgesWrapper[^"']*["'][^>]*>.*?<a[^>]*href=["']([^"']+)["'][^>]*>([^<]+)</a>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        ).find(html)
+        val path = m?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val name = m?.groupValues?.getOrNull(2)?.let { decodeHtmlEntities(it) }?.trim().orEmpty()
+        return name to path
     }
 
     private fun extractFirstMatch(text: String, vararg regexes: Regex): String? {
@@ -460,7 +569,7 @@ object StoryboardThumbLoader {
             .header("Referer", PrivateHubExtractor.REFERER)
             .build()
 
-        YouTubeExtractorService.downloader.client.newCall(req).execute().use { resp ->
+        VaultNetworkClient.client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val bytes = resp.body?.bytes() ?: return null
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null

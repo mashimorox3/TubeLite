@@ -14,8 +14,11 @@ import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.shouldKeepScreenAwake
+import com.tubelite.player.ui.tiktok.TikTokExtractor
 import com.tubelite.player.ui.vault.PrivateHubExtractor
 import com.tubelite.player.ui.vault.PrivateVaultFilter
+import com.tubelite.player.ui.vault.VaultNetworkClient
+import com.tubelite.player.ui.vault.VaultPasscodeManager
 import com.tubelite.player.ui.vault.VaultStoryboardSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -281,5 +284,66 @@ class TubeFormattingTest {
         val (sheetUrl, tileIdx) = PrivateHubExtractor.resolveStoryboardCoordinates(spec, 265L, 25)
         assertEquals("https://ei.phncdn.com/v/S1.jpg", sheetUrl)
         assertEquals(1, tileIdx)
+    }
+
+    @Test
+    fun parsesTikTokFeedUsDohJsonPornstarsAndValidatesPasscodeHash() {
+        // 1. TikTok feed JSON parsing
+        val ttJson = """
+            {
+              "code": 0,
+              "data": {
+                "cursor": 15,
+                "videos": [
+                  {
+                    "video_id": "73829101",
+                    "title": "Demo TikTok VN",
+                    "play": "https://cdn.example/play.mp4",
+                    "hdplay": "https://cdn.example/hd.mp4",
+                    "cover": "https://cdn.example/cover.jpg",
+                    "duration": 24,
+                    "play_count": 150000,
+                    "digg_count": 12400,
+                    "comment_count": 320,
+                    "author": { "unique_id": "creator_vn", "nickname": "Creator VN", "avatar": "https://cdn.example/av.jpg" }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val page = TikTokExtractor.parseFeedJson(ttJson)
+        assertEquals(1, page.items.size)
+        assertEquals(15L, page.nextCursor)
+        assertEquals("https://cdn.example/hd.mp4", page.items[0].bestPlayUrl)
+        assertEquals("12.4K", TikTokExtractor.formatCompactCount(page.items[0].likeCount))
+
+        // 2. US DoH JSON Answer parsing (1.1.1.1 / 8.8.8.8)
+        val dohJson = """{"Status":0,"Answer":[{"name":"www.pornhub.com","type":1,"TTL":300,"data":"66.254.114.41"}]}"""
+        val ips = VaultNetworkClient.parseDohAnswerIps(dohJson)
+        assertEquals(listOf("66.254.114.41"), ips)
+
+        // 3. Pornstars HTML parsing
+        val starsHtml = """
+            <li class="pornstar">
+              <span class="rank_number">1</span>
+              <a href="/pornstar/sample-star" title="Sample Star">
+                <img data-thumb_url="https://ei.phncdn.com/stars/sample.jpg" alt="Sample Star" />
+              </a>
+              <span class="pornStarName">Sample Star</span>
+              <span class="videosNumber">142 Videos</span>
+            </li>
+        """.trimIndent()
+        val stars = PrivateHubExtractor.parsePornstarsHtml(starsHtml)
+        assertEquals(1, stars.size)
+        assertEquals("/pornstar/sample-star", stars[0].profilePath)
+        assertEquals("Sample Star", stars[0].name)
+        assertEquals("#1", stars[0].rankText)
+
+        // 4. Passcode validation & SHA-256 hashing
+        assertTrue(VaultPasscodeManager.isValidPin("1234"))
+        assertFalse(VaultPasscodeManager.isValidPin("12"))
+        assertFalse(VaultPasscodeManager.isValidPin("abcd"))
+        assertEquals(VaultPasscodeManager.hashPin("2468"), VaultPasscodeManager.hashPin("2468"))
+        assertFalse(VaultPasscodeManager.hashPin("2468") == VaultPasscodeManager.hashPin("1357"))
     }
 }
