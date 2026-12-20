@@ -4,6 +4,7 @@ import com.tubelite.player.account.AccountSessionManager
 import com.tubelite.player.data.CachedWifiVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.WatchHistoryEntry
+import com.tubelite.player.data.YtCategory
 import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.download.ParallelDownloadEngine
 import com.tubelite.player.download.SmartWifiCacheManager
@@ -263,10 +264,22 @@ class TubeFormattingTest {
         val page = TikTokExtractor.parseFeedJson(ttJson)
         assertEquals(1, page.items.size)
         assertEquals(15L, page.nextCursor)
-        assertEquals("https://cdn.example/hd.mp4", page.items[0].bestPlayUrl)
+        assertEquals("https://cdn.example/play.mp4", page.items[0].smoothStreamUrl)
+        assertEquals("https://cdn.example/hd.mp4", page.items[0].bestDownloadUrl)
         assertEquals("12.4K", TikTokExtractor.formatCompactCount(page.items[0].likeCount))
 
-        // 2. Optional YouTube & TikTok session cookie detection + username normalization
+        // 2. Freshness scoring prioritizes hours/days-old trends over multi-year-old videos
+        val hoursAgo = YouTubeExtractorService.freshnessScore("3 giờ trước")
+        val daysAgo = YouTubeExtractorService.freshnessScore("2 ngày trước")
+        val yearsAgo = YouTubeExtractorService.freshnessScore("2 năm trước")
+        assertTrue(hoursAgo > daysAgo)
+        assertTrue(daysAgo > yearsAgo)
+        assertTrue(
+            YouTubeExtractorService.buildTrendingTopicQuery(YtCategory("custom_1", "Bóng đá", "Bóng đá"), 2026)
+                .contains("2026")
+        )
+
+        // 3. Optional YouTube & TikTok session cookie detection + username normalization
         assertTrue(AccountSessionManager.hasYouTubeAuthCookies("PREF=tz=Asia.Ho_Chi_Minh; SAPISID=abc123; SID=xyz"))
         assertFalse(AccountSessionManager.hasYouTubeAuthCookies("VISITOR_INFO1_LIVE=anon"))
         assertTrue(AccountSessionManager.hasTikTokAuthCookies("tt_webid=1; sessionid=sec999"))

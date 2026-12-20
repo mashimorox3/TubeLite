@@ -3,24 +3,23 @@ package com.tubelite.player.ui.history
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Headphones
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,42 +33,42 @@ import androidx.compose.ui.unit.dp
 import com.tubelite.player.BuildConfig
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtVideoItem
-import com.tubelite.player.download.SmartWifiCacheManager
-import com.tubelite.player.ui.account.AccountSettingsCard
 import com.tubelite.player.ui.components.CompactVideoRow
-import com.tubelite.player.ui.ota.TubeOtaUpdateCard
-import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
 import com.tubelite.player.youtube.YouTubeExtractorService
 
+/**
+ * Clean, uncluttered Watch History screen dedicated strictly to watched video statistics and
+ * instant resume — all app settings are grouped inside the dedicated Settings screen.
+ */
 @Composable
 fun WatchHistoryScreen(
     onOpenVideo: (YtVideoItem) -> Unit,
+    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val history by TubeStorageRepository.watchHistory.collectAsState()
-    val bgPlayback by TubeStorageRepository.backgroundPlaybackEnabled.collectAsState()
-    val cachedVideos by SmartWifiCacheManager.cachedVideos.collectAsState()
-    val cacheBytes = cachedVideos.sumOf { it.fileSizeBytes }
+    val totalWatchedMin = history.sumOf { (it.lastPositionMs / 60_000L).coerceAtLeast(0L) }
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Compact header with History stats + Settings button (zero frozen cards blocking the list!)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = "Lịch sử & Cài đặt",
+                        text = "Lịch sử xem",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
@@ -81,102 +80,45 @@ fun WatchHistoryScreen(
                     )
                 }
                 Text(
-                    text = "TubeLite v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) · Tài khoản tùy chọn",
+                    text = "${history.size} video đã xem · Tổng ~${totalWatchedMin} phút · Tự nhớ vị trí tua",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (history.isNotEmpty()) {
-                TextButton(onClick = { TubeStorageRepository.clearHistory() }) {
-                    Text("Xóa hết")
-                }
-            }
-        }
 
-        // Background audio playback toggle card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            )
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Headphones,
-                    contentDescription = null,
-                    tint = if (bgPlayback) TubeEmerald else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Phát nhạc nền khi tắt màn hình",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Giữ âm thanh chạy mượt khi khóa máy hoặc mở app khác + nút điều khiển màn hình khóa",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = { TubeStorageRepository.clearHistory() }) {
+                        Text("Xóa hết")
+                    }
                 }
-                Switch(
-                    checked = bgPlayback,
-                    onCheckedChange = { TubeStorageRepository.setBackgroundPlaybackEnabled(it) }
-                )
-            }
-        }
-
-        // Quick Smart Wi-Fi Cache storage clear card
-        if (cachedVideos.isNotEmpty()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Surface(
+                    onClick = onOpenSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.DeleteSweep,
-                        contentDescription = null,
-                        tint = TubeCrimson
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = "Cài đặt",
+                            tint = TubeEmerald,
+                            modifier = Modifier.size(17.dp)
+                        )
                         Text(
-                            text = "Bộ nhớ đệm Wi-Fi (${cachedVideos.size} video)",
-                            style = MaterialTheme.typography.titleSmall,
+                            text = "Cài đặt",
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Text(
-                            text = "Đang dùng ${YouTubeExtractorService.formatFileSize(cacheBytes)} · Tự xóa sau 7 ngày",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    TextButton(onClick = { SmartWifiCacheManager.clearAllCachedVideos() }) {
-                        Text("Dọn cache", color = TubeCrimson)
                     }
                 }
             }
         }
 
-        // Optional YouTube & TikTok Account Sign-In Card
-        AccountSettingsCard()
-
-        // Self-Updating OTA Card
-        TubeOtaUpdateCard()
+        HorizontalDivider()
 
         if (history.isEmpty()) {
             Box(
@@ -198,6 +140,7 @@ fun WatchHistoryScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
+                contentPadding = PaddingValues(bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 items(history, key = { it.url }) { entry ->

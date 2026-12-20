@@ -28,19 +28,13 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
+import java.util.Calendar
 import java.util.Locale
 
 object YouTubeExtractorService {
 
     val categories: List<YtCategory>
         get() = TubeStorageRepository.defaultCategories
-
-    private val shortsQueryBatches = listOf(
-        listOf("#shorts việt nam", "shorts giải trí hài hước việt nam"),
-        listOf("#shorts trending", "youtube shorts animation funny"),
-        listOf("#shorts phim hay", "shorts review phim ngắn"),
-        listOf("#shorts ẩm thực du lịch", "shorts công nghệ mẹo vặt")
-    )
 
     val downloader = NewPipeOkHttpDownloader()
 
@@ -72,50 +66,9 @@ object YouTubeExtractorService {
                     }.getOrDefault(emptyList())
                     if (kioskItems.isNotEmpty()) return@runCatching kioskItems
                 }
-                if (category.id == "shorts") {
-                    val primary = performVideoSearch("#shorts việt nam")
-                    val extra = if (primary.count { isShortLike(it) } < 12) {
-                        runCatching { performVideoSearch("shorts hài hước giải trí việt nam") }
-                            .getOrDefault(emptyList())
-                    } else {
-                        emptyList()
-                    }
-                    val merged = (primary + extra).distinctBy { it.url }
-                    val onlyShorts = merged.filter { isShortLike(it) }
-                    return@runCatching if (onlyShorts.size >= 6) {
-                        onlyShorts.sortedByDescending { it.url.contains("/shorts/", ignoreCase = true) }
-                    } else {
-                        merged.sortedWith(
-                            compareByDescending<YtVideoItem> { it.url.contains("/shorts/", ignoreCase = true) }
-                                .thenBy { if (it.durationSeconds in 1L..180L) 0 else 1 }
-                        )
-                    }
-                }
-                performVideoSearch(category.fallbackQuery)
-            }
-        }
-
-    suspend fun loadShortsFeed(batchIndex: Int = 0): Result<List<YtVideoItem>> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                ensureInitialized()
-                val queries = shortsQueryBatches[batchIndex.mod(shortsQueryBatches.size)]
-                val combined = ArrayList<YtVideoItem>()
-                for (q in queries) {
-                    val found = runCatching { performVideoSearch(q) }.getOrDefault(emptyList())
-                    combined.addAll(found)
-                }
-                val deduped = combined.distinctBy { it.url }
-                val shortItems = deduped.filter { isShortLike(it) }
-                val finalList = if (shortItems.size >= 5) {
-                    shortItems
-                } else {
-                    deduped
-                }
-                finalList.sortedWith(
-                    compareByDescending<YtVideoItem> { it.url.contains("/shorts/", ignoreCase = true) }
-                        .thenBy { if (it.durationSeconds in 1L..90L) 0 else 1 }
-                )
+                val freshQuery = buildTrendingTopicQuery(category)
+                val items = performVideoSearch(freshQuery)
+                sortByTrendingFreshness(items)
             }
         }
 
@@ -210,15 +163,52 @@ object YouTubeExtractorService {
             }.getOrDefault(emptyList())
         }
 
-    private fun isShortLike(item: YtVideoItem): Boolean {
-        if (item.isLive) return false
-        return item.url.contains("/shorts/", ignoreCase = true) ||
-            (item.durationSeconds in 1L..180L)
+    fun buildTrendingTopicQuery(category: YtCategory, year: Int = Calendar.getInstance().get(Calendar.YEAR)): String {
+        val base = category.fallbackQuery.trim()
+        val hasYear = Regex("\\b20\\d{2}\\b").containsMatchIn(base)
+        return when (category.id) {
+            "trending" -> "thịnh hành việt nam mới nhất $year"
+            "new_movies" -> "phim mới thuyết minh full $year"
+            "xuyen_khong" -> "review phim xuyên không cổ trang mới nhất $year"
+            "music" -> "nhạc trẻ việt hot trending $year"
+            "gaming" -> "gaming liên quân mới nhất $year"
+            "news" -> "tin tức thời sự việt nam hôm nay"
+            "tech" -> "đánh giá công nghệ mới nhất $year"
+            "podcast" -> "podcast tiếng việt mới nhất $year"
+            else -> if (hasYear || base.contains("hôm nay", ignoreCase = true)) base else "$base mới nhất $year"
+        }
+    }
+
+    /**
+     * Scores how recently a video was uploaded so fresh trending videos always rise to the top
+     * instead of multi-year-old search results.
+     */
+    fun freshnessScore(uploadDateText: String, isLive: Boolean = false): Int {
+        if (isLive) return 100
+        val lower = uploadDateText.lowercase()
+        if (lower.isBlank()) return 35
+        val num = Regex("(\\d+)").find(lower)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+        return when {
+            lower.contains("phút") || lower.contains("minute") || lower.contains("giây") || lower.contains("second") -> 100
+            lower.contains("giờ") || lower.contains("hour") -> 95
+            lower.contains("ngày") || lower.contains("day") -> (90 - num.coerceAtMost(7) * 2).coerceAtLeast(74)
+            lower.contains("tuần") || lower.contains("week") -> (70 - num.coerceAtMost(4) * 4).coerceAtLeast(52)
+            lower.contains("tháng") || lower.contains("month") -> (45 - num.coerceAtMost(11) * 2).coerceAtLeast(22)
+            lower.contains("năm") || lower.contains("year") -> (12 - num.coerceAtMost(5) * 2).coerceAtLeast(1)
+            else -> 40
+        }
+    }
+
+    fun sortByTrendingFreshness(items: List<YtVideoItem>): List<YtVideoItem> {
+        return items.sortedWith(
+            compareByDescending<YtVideoItem> { freshnessScore(it.uploadDateText, it.isLive) }
+                .thenByDescending { it.viewCount }
+        )
     }
 
     private fun performVideoSearch(query: String): List<YtVideoItem> {
         if (query.isBlank()) return emptyList()
-        val extractor = ServiceList.YouTube.getSearchExtractor(query)
+        val extractor = ServiceList.YouTube.getSearchExtractor(query, listOf("videos"), "")
         extractor.fetchPage()
         return extractor.initialPage.items
             .filterIsInstance<StreamInfoItem>()

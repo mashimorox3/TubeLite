@@ -76,6 +76,7 @@ import com.tubelite.player.ui.components.MiniPlayerBar
 import com.tubelite.player.ui.history.WatchHistoryScreen
 import com.tubelite.player.ui.home.HomeFeedScreen
 import com.tubelite.player.ui.offline.OfflineDownloadsScreen
+import com.tubelite.player.ui.settings.SettingsScreen
 import com.tubelite.player.ui.tiktok.TikTokFeedScreen
 import com.tubelite.player.ui.watch.WatchVideoScreen
 import com.tubelite.player.youtube.YouTubeExtractorService
@@ -103,9 +104,12 @@ fun TubeLiteApp() {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var homeBarsVisible by remember { mutableStateOf(true) }
 
-    // Shared Watch screen state (persists seamlessly when minimized to MiniPlayer!)
+    // Shared Watch & Settings screen state
     var isWatchScreenOpen by remember { mutableStateOf(false) }
+    var isSettingsOpen by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
+    var feedRefreshTrigger by remember { mutableIntStateOf(0) }
+    var lastBackgroundAtMs by remember { mutableStateOf(0L) }
     var currentVideoUrl by remember { mutableStateOf<String?>(null) }
     var onlineDetails by remember { mutableStateOf<YtPlaybackDetails?>(null) }
     var offlineItem by remember { mutableStateOf<OfflineVideoItem?>(null) }
@@ -140,12 +144,20 @@ fun TubeLiteApp() {
         }
     }
 
-    // Save watch progress & cut video decoding when backgrounded; re-enable video smoothly on foreground!
+    // Save watch progress & cut video decoding when backgrounded; auto-refresh feeds when returning after >= 10m!
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> TubePlaybackService.onAppBackgrounded()
-                Lifecycle.Event.ON_START -> TubePlaybackService.onAppForegrounded()
+                Lifecycle.Event.ON_STOP -> {
+                    lastBackgroundAtMs = System.currentTimeMillis()
+                    TubePlaybackService.onAppBackgrounded()
+                }
+                Lifecycle.Event.ON_START -> {
+                    TubePlaybackService.onAppForegrounded()
+                    if (lastBackgroundAtMs > 0L && System.currentTimeMillis() - lastBackgroundAtMs >= 10 * 60 * 1000L) {
+                        feedRefreshTrigger++
+                    }
+                }
                 else -> Unit
             }
         }
@@ -203,15 +215,15 @@ fun TubeLiteApp() {
         }
     }
 
-    val showBottomBar = !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
+    val showBottomBar = !isSettingsOpen && !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
             Column {
-                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on TikTok tab)
+                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on TikTok/Settings)
                 val activeMeta = nowPlaying
-                if (!isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
+                if (!isSettingsOpen && !isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
                     key(activeMeta.videoUrl) {
                         MiniPlayerBar(
                             meta = activeMeta,
@@ -321,7 +333,12 @@ fun TubeLiteApp() {
                 .padding(innerPadding)
         }
 
-        if (isWatchScreenOpen) {
+        if (isSettingsOpen) {
+            SettingsScreen(
+                onBack = { isSettingsOpen = false },
+                modifier = contentModifier
+            )
+        } else if (isWatchScreenOpen) {
             WatchVideoScreen(
                 onlineDetails = onlineDetails,
                 offlineItem = offlineItem,
@@ -372,11 +389,13 @@ fun TubeLiteApp() {
                 0 -> HomeFeedScreen(
                     barsVisible = homeBarsVisible,
                     onBarsVisibleChange = { homeBarsVisible = it },
+                    refreshSignal = feedRefreshTrigger,
                     onOpenVideo = { openOnlineVideo(it) },
-                    onOpenSettingsTab = { selectedTab = 4 },
+                    onOpenSettingsTab = { isSettingsOpen = true },
                     modifier = contentModifier
                 )
                 1 -> TikTokFeedScreen(
+                    refreshSignal = feedRefreshTrigger,
                     modifier = contentModifier
                 )
                 2 -> FavoriteChannelsScreen(
@@ -389,6 +408,7 @@ fun TubeLiteApp() {
                 )
                 4 -> WatchHistoryScreen(
                     onOpenVideo = { openOnlineVideo(it) },
+                    onOpenSettings = { isSettingsOpen = true },
                     modifier = contentModifier
                 )
             }

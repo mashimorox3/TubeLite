@@ -40,6 +40,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +50,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -84,10 +86,12 @@ import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeFeedScreen(
     barsVisible: Boolean,
     onBarsVisibleChange: (Boolean) -> Unit,
+    refreshSignal: Int = 0,
     onOpenVideo: (YtVideoItem) -> Unit,
     onOpenSettingsTab: () -> Unit,
     modifier: Modifier = Modifier
@@ -110,6 +114,7 @@ fun HomeFeedScreen(
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var videos by remember { mutableStateOf<List<YtVideoItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     val resumeCandidate = remember(history) {
@@ -119,22 +124,29 @@ fun HomeFeedScreen(
         }
     }
 
-    LaunchedEffect(selectedCategory, activeSearchTerm) {
-        isLoading = true
-        errorMsg = null
-        val term = activeSearchTerm
-        val res = if (!term.isNullOrBlank()) {
-            YouTubeExtractorService.searchVideos(term)
-        } else {
-            YouTubeExtractorService.loadCategoryFeed(selectedCategory)
+    fun fetchCurrentFeed(pullRefresh: Boolean = false) {
+        scope.launch {
+            if (pullRefresh) isRefreshing = true else isLoading = true
+            errorMsg = null
+            val term = activeSearchTerm
+            val res = if (!term.isNullOrBlank()) {
+                YouTubeExtractorService.searchVideos(term)
+            } else {
+                YouTubeExtractorService.loadCategoryFeed(selectedCategory)
+            }
+            res.onSuccess { list ->
+                videos = list
+                if (list.isEmpty()) errorMsg = "Không tìm thấy video phù hợp."
+            }.onFailure { err ->
+                if (!pullRefresh) errorMsg = err.message ?: "Không thể tải danh sách video."
+            }
+            isLoading = false
+            isRefreshing = false
         }
-        res.onSuccess { list ->
-            videos = list
-            if (list.isEmpty()) errorMsg = "Không tìm thấy video phù hợp."
-        }.onFailure { err ->
-            errorMsg = err.message ?: "Không thể tải danh sách video."
-        }
-        isLoading = false
+    }
+
+    LaunchedEffect(selectedCategory, activeSearchTerm, refreshSignal) {
+        fetchCurrentFeed(pullRefresh = false)
     }
 
     LaunchedEffect(searchQuery) {
@@ -250,6 +262,15 @@ fun HomeFeedScreen(
                                         suggestions = emptyList()
                                         focusManager.clearFocus()
                                     }
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Làm mới trend",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable { fetchCurrentFeed(pullRefresh = true) }
                             )
                         }
                     }
@@ -428,13 +449,18 @@ fun HomeFeedScreen(
                 }
             }
             else -> {
-                LazyColumn(
+                PullToRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = { fetchCurrentFeed(pullRefresh = true) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (isShortsGridMode) 8.dp else 10.dp)
+                        .weight(1f)
                 ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isShortsGridMode) 8.dp else 10.dp)
+                    ) {
                     val pendingUpdate = (otaState as? OtaUiState.UpdateAvailable)?.release
                         ?: (otaState as? OtaUiState.ReadyToInstall)?.release
                     if (pendingUpdate != null) {
@@ -557,6 +583,7 @@ fun HomeFeedScreen(
                             )
                         }
                     }
+                }
                 }
             }
         }
