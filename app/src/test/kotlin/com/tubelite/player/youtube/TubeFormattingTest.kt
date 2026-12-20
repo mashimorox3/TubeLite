@@ -3,6 +3,7 @@ package com.tubelite.player.youtube
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.WatchHistoryEntry
 import com.tubelite.player.data.YtQualityOption
+import com.tubelite.player.ota.OtaUpdateManager
 import com.tubelite.player.player.DeviceCodecHelper
 import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.TubePlaybackService
@@ -11,6 +12,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class TubeFormattingTest {
 
@@ -103,5 +106,28 @@ class TubeFormattingTest {
         assertEquals(2, NetworkQualitySelector.findNextLowerQualityIndex(qualities, 1))
         assertEquals(3, NetworkQualitySelector.findNextLowerQualityIndex(qualities, 2))
         assertNull(NetworkQualitySelector.findNextLowerQualityIndex(qualities, 3))
+    }
+
+    @Test
+    fun hasDefaultOtaSourceNewCategoriesAndCleansUpApkCache() {
+        assertEquals("mashimorox3/TubeLite", OtaUpdateManager.DEFAULT_OTA_SOURCE)
+
+        val ids = YouTubeExtractorService.categories.map { it.id }
+        assertTrue(ids.contains("shorts"))
+        assertTrue(ids.contains("new_movies"))
+        assertTrue(ids.contains("xuyen_khong"))
+
+        val tempDir = Files.createTempDirectory("tubelite_ota_test").toFile()
+        try {
+            val apk = File(tempDir, "TubeLite-v1.2.1.apk").apply { writeText("fake") }
+            val other = File(tempDir, "keep.json").apply { writeText("{}") }
+
+            val removed = OtaUpdateManager.cleanupDownloadedApks(tempDir)
+            assertEquals(1, removed)
+            assertFalse(apk.exists())
+            assertTrue(other.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

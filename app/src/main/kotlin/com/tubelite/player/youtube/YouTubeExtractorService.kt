@@ -32,6 +32,9 @@ object YouTubeExtractorService {
 
     val categories = listOf(
         YtCategory("trending", "Thịnh hành", "nhạc trẻ mới nhất việt nam"),
+        YtCategory("shorts", "Shorts", "#shorts việt nam giải trí"),
+        YtCategory("new_movies", "Phim mới", "phim mới hay nhất thuyết minh full"),
+        YtCategory("xuyen_khong", "Xuyên không", "review phim xuyên không cổ trang hay nhất"),
         YtCategory("music", "Âm nhạc", "nhạc việt hot nhất hiện nay"),
         YtCategory("gaming", "Gaming", "liên quân mobile gaming việt nam"),
         YtCategory("news", "Tin tức", "tin tức thời sự việt nam hôm nay"),
@@ -68,6 +71,25 @@ object YouTubeExtractorService {
                             .mapNotNull { it.toYtVideoItem() }
                     }.getOrDefault(emptyList())
                     if (kioskItems.isNotEmpty()) return@runCatching kioskItems
+                }
+                if (category.id == "shorts") {
+                    val primary = performVideoSearch("#shorts việt nam")
+                    val extra = if (primary.count { isShortLike(it) } < 12) {
+                        runCatching { performVideoSearch("shorts hài hước giải trí việt nam") }
+                            .getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    val merged = (primary + extra).distinctBy { it.url }
+                    val onlyShorts = merged.filter { isShortLike(it) }
+                    return@runCatching if (onlyShorts.size >= 6) {
+                        onlyShorts.sortedByDescending { it.url.contains("/shorts/", ignoreCase = true) }
+                    } else {
+                        merged.sortedWith(
+                            compareByDescending<YtVideoItem> { it.url.contains("/shorts/", ignoreCase = true) }
+                                .thenBy { if (it.durationSeconds in 1L..180L) 0 else 1 }
+                        )
+                    }
                 }
                 performVideoSearch(category.fallbackQuery)
             }
@@ -163,6 +185,12 @@ object YouTubeExtractorService {
                 ServiceList.YouTube.suggestionExtractor.suggestionList(trimmed).take(6)
             }.getOrDefault(emptyList())
         }
+
+    private fun isShortLike(item: YtVideoItem): Boolean {
+        if (item.isLive) return false
+        return item.url.contains("/shorts/", ignoreCase = true) ||
+            (item.durationSeconds in 1L..180L)
+    }
 
     private fun performVideoSearch(query: String): List<YtVideoItem> {
         if (query.isBlank()) return emptyList()
