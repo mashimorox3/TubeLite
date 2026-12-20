@@ -123,8 +123,19 @@ class TubeFormattingTest {
         assertEquals("mashimorox3/TubeLite", OtaUpdateManager.DEFAULT_OTA_SOURCE)
 
         val ids = YouTubeExtractorService.categories.map { it.id }
-        assertTrue(ids.contains("new_movies"))
-        assertTrue(ids.contains("xuyen_khong"))
+        assertTrue(ids.contains("music"))
+        assertTrue(ids.contains("science"))
+        assertTrue(ids.contains("tech"))
+        assertTrue(ids.contains("health"))
+        assertTrue(ids.contains("education"))
+
+        // Verify custom short topic add/remove/reset for Vietnam trending vertical feed
+        val addedShort = TubeStorageRepository.addCustomShortTopic("Tài chính")
+        assertTrue(addedShort != null)
+        assertTrue(TubeStorageRepository.customShortTopics.value.any { it.label == "Tài chính" })
+        TubeStorageRepository.removeCustomShortTopic(addedShort!!.id)
+        assertFalse(TubeStorageRepository.customShortTopics.value.any { it.label == "Tài chính" })
+        TubeStorageRepository.resetShortTopicsToDefault()
 
         // Verify custom category add/remove/reset + default loudness boost
         val added = TubeStorageRepository.addCustomCategory("Phim Kiếm Hiệp")

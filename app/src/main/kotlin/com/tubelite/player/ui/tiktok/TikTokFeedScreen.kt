@@ -8,6 +8,7 @@ import android.view.TextureView
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.annotation.OptIn
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -18,8 +19,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
@@ -31,6 +34,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Comment
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Pause
@@ -40,6 +45,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,13 +63,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -83,9 +89,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -100,6 +109,8 @@ import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.shouldKeepScreenAwake
 import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
+import com.tubelite.player.youtube.NewPipeOkHttpDownloader
+import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -110,11 +121,11 @@ private tailrec fun Context.findTikTokActivity(): Activity? = when (this) {
 }
 
 /**
- * Native-app-grade smooth vertical TikTok player:
+ * Native-app-grade smooth vertical Vietnam Trending player:
  * - Dedicated ExoPlayer + TextureView (zero SurfaceView black-hole tearing during vertical scroll!)
- * - 64 MB SimpleCache + background CacheWriter prefetch of next 1-2 videos for instant 0ms swiping
+ * - 64 MB SimpleCache + background prefetch of next 1-2 videos for instant zero-stutter swiping
+ * - Customizable Vietnam trending topics (Xu hướng VN, Âm nhạc, Khoa học, Công nghệ, Y tế, Giáo dục... + add/remove freely!)
  * - Holds crisp cover image seamlessly until onRenderedFirstFrame() fires (zero black flash!)
- * - Fresh 7-day Vietnamese trending videos + optional linked @ID profile feed + 32-bit Float Hi-Fi audio
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -126,19 +137,27 @@ fun TikTokFeedScreen(
     val activity = remember(context) { context.findTikTokActivity() }
     val scope = rememberCoroutineScope()
 
+    val topics by TubeStorageRepository.customShortTopics.collectAsState()
     val audioBoostMb by TubeStorageRepository.audioBoostMb.collectAsState()
     val audioEqMode by TubeStorageRepository.audioEqMode.collectAsState()
     val linkedTikTokUser by AccountSessionManager.tikTokUsername.collectAsState()
     val downloadMsg by OfflineDownloadManager.lastMessage.collectAsState()
 
-    var selectedCategory by remember { mutableStateOf(TikTokExtractor.categories.first()) }
+    var selectedTopicId by remember { mutableStateOf(topics.firstOrNull()?.id ?: "vn_trend") }
+    val selectedTopic = topics.firstOrNull { it.id == selectedTopicId }
+        ?: topics.firstOrNull()
+        ?: TubeStorageRepository.defaultShortTopics.first()
+
     var viewingMyProfile by remember { mutableStateOf(false) }
     var activeSearchTerm by remember { mutableStateOf<String?>(null) }
-    var rotationSeed by remember { mutableIntStateOf((System.currentTimeMillis() / 60_000L).toInt()) }
+    var manualRefreshCounter by remember { mutableIntStateOf(0) }
     var showSearchDialog by remember { mutableStateOf(false) }
+    var showManageTopicsDialog by remember { mutableStateOf(false) }
     var draftSearch by remember { mutableStateOf("") }
+    var newTopicInput by remember { mutableStateOf("") }
 
     var videos by remember { mutableStateOf<List<TikTokVideoItem>>(emptyList()) }
+    val ytDetailsCache = remember { mutableStateMapOf<String, YtPlaybackDetails>() }
     var nextCursor by remember { mutableLongStateOf(0L) }
     var isLoading by remember { mutableStateOf(true) }
     var isLoadingMore by remember { mutableStateOf(false) }
@@ -152,13 +171,16 @@ fun TikTokFeedScreen(
     var playbackProgress by remember { mutableFloatStateOf(0f) }
     var showTapFeedback by remember { mutableStateOf(false) }
 
-    // Dedicated smooth TikTok ExoPlayer backed by SimpleCache (400ms fast start!)
     val audioEngine = remember { AudioEnhancementEngine() }
     val cacheDataSourceFactory = remember(context) {
         TikTokVideoCache.buildCacheDataSourceFactory(context)
     }
+    val okHttpFactory = remember {
+        OkHttpDataSource.Factory(YouTubeExtractorService.downloader.client)
+            .setUserAgent(NewPipeOkHttpDownloader.USER_AGENT)
+    }
+
     val tikTokPlayer = remember(context) {
-        // Pause YouTube background audio cleanly when opening TikTok
         TubePlaybackService.activePlayer.value?.pause()
 
         val audioAttrs = AudioAttributes.Builder()
@@ -258,7 +280,7 @@ fun TikTokFeedScreen(
                 !term.isNullOrBlank() -> TikTokExtractor.searchVideos(term, cursorToUse)
                 viewingMyProfile && linkedTikTokUser.isNotBlank() ->
                     TikTokExtractor.loadUserPosts(linkedTikTokUser, cursorToUse)
-                else -> TikTokExtractor.loadCategoryFeed(selectedCategory, cursorToUse, rotationSeed)
+                else -> TikTokExtractor.loadVietnamTopicFeed(selectedTopic, cursorToUse)
             }
             res.onSuccess { page ->
                 nextCursor = page.nextCursor
@@ -268,23 +290,24 @@ fun TikTokFeedScreen(
                     videos = videos + fresh
                 } else {
                     videos = page.items
-                    if (page.items.isEmpty()) errorMsg = "Không tải được danh sách TikTok."
+                    if (page.items.isEmpty()) errorMsg = "Không tải được video xu hướng cho chủ đề này."
                 }
             }.onFailure { err ->
-                if (!append) errorMsg = err.message ?: "Lỗi kết nối máy chủ TikTok."
+                if (!append) errorMsg = err.message ?: "Lỗi kết nối mạng."
             }
             isLoading = false
             isLoadingMore = false
         }
     }
 
-    LaunchedEffect(selectedCategory, activeSearchTerm, viewingMyProfile, linkedTikTokUser, refreshSignal, rotationSeed) {
+    LaunchedEffect(selectedTopic.id, activeSearchTerm, viewingMyProfile, linkedTikTokUser, refreshSignal, manualRefreshCounter) {
         loadFeed(append = false)
     }
 
-    fun playTikTokItem(item: TikTokVideoItem) {
+    suspend fun playVerticalItem(item: TikTokVideoItem) {
         firstFrameRendered = false
         playbackProgress = 0f
+
         val detected = if (audioEqMode == AudioEqMode.AUTO) {
             AudioEnhancementEngine.detectGenreProfile(item.title, item.authorNickname)
         } else {
@@ -292,8 +315,35 @@ fun TikTokFeedScreen(
         }
         audioEngine.attachAndApply(tikTokPlayer.audioSessionId, detected, audioBoostMb)
 
-        val mediaSource = ProgressiveMediaSource.Factory(cacheDataSourceFactory)
-            .createMediaSource(MediaItem.fromUri(item.smoothStreamUrl))
+        if (item.isDirectStream) {
+            val mediaSource = ProgressiveMediaSource.Factory(cacheDataSourceFactory)
+                .createMediaSource(MediaItem.fromUri(item.smoothStreamUrl))
+            tikTokPlayer.setMediaSource(mediaSource, true)
+            tikTokPlayer.prepare()
+            tikTokPlayer.playWhenReady = true
+            return
+        }
+
+        val ytUrl = item.sourceYouTubeUrl ?: return
+        val details = ytDetailsCache[item.id] ?: run {
+            YouTubeExtractorService.extractPlaybackDetails(ytUrl).getOrNull()?.also {
+                ytDetailsCache[item.id] = it
+            }
+        } ?: return
+
+        val q = details.qualities.firstOrNull { !it.isAudioOnly && it.height in 480..1080 }
+            ?: details.qualities.firstOrNull { !it.isAudioOnly }
+            ?: return
+
+        val mediaSource = when {
+            q.isHls -> HlsMediaSource.Factory(okHttpFactory).createMediaSource(MediaItem.fromUri(q.videoUrl))
+            !q.audioUrl.isNullOrBlank() -> {
+                val vSrc = ProgressiveMediaSource.Factory(okHttpFactory).createMediaSource(MediaItem.fromUri(q.videoUrl))
+                val aSrc = ProgressiveMediaSource.Factory(okHttpFactory).createMediaSource(MediaItem.fromUri(q.audioUrl))
+                MergingMediaSource(false, vSrc, aSrc)
+            }
+            else -> ProgressiveMediaSource.Factory(okHttpFactory).createMediaSource(MediaItem.fromUri(q.videoUrl))
+        }
         tikTokPlayer.setMediaSource(mediaSource, true)
         tikTokPlayer.prepare()
         tikTokPlayer.playWhenReady = true
@@ -313,7 +363,7 @@ fun TikTokFeedScreen(
                 ) {
                     CircularProgressIndicator(color = Color.White)
                     Text(
-                        text = "Đang tải TikTok xu hướng mới nhất...",
+                        text = "Đang tải xu hướng VN · ${selectedTopic.label}...",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.85f)
                     )
@@ -330,10 +380,7 @@ fun TikTokFeedScreen(
                         color = Color.White.copy(alpha = 0.85f),
                         textAlign = TextAlign.Center
                     )
-                    OutlinedButton(onClick = {
-                        rotationSeed++
-                        loadFeed(append = false)
-                    }) {
+                    OutlinedButton(onClick = { manualRefreshCounter++ }) {
                         Text("Thử lại", color = Color.White)
                     }
                 }
@@ -341,20 +388,27 @@ fun TikTokFeedScreen(
             else -> {
                 val pagerState = rememberPagerState(pageCount = { videos.size })
 
-                // React to settledPage so quick half-swipes never stutter playback, and prefetch next 2 videos!
                 LaunchedEffect(pagerState.settledPage, videos.size) {
                     val idx = pagerState.settledPage
                     val active = videos.getOrNull(idx) ?: return@LaunchedEffect
-                    playTikTokItem(active)
+                    playVerticalItem(active)
 
-                    // Pre-cache opening bytes of the next 2 clips into 64MB SimpleCache for instant swiping!
-                    val upcoming = listOfNotNull(
-                        videos.getOrNull(idx + 1)?.smoothStreamUrl,
-                        videos.getOrNull(idx + 2)?.smoothStreamUrl
-                    )
-                    TikTokVideoCache.prefetchUpcoming(context, upcoming)
+                    // Pre-cache or pre-extract the next 2 clips silently for instant swiping!
+                    val nextItems = listOfNotNull(videos.getOrNull(idx + 1), videos.getOrNull(idx + 2))
+                    val directUrls = nextItems.filter { it.isDirectStream }.map { it.smoothStreamUrl }
+                    if (directUrls.isNotEmpty()) {
+                        TikTokVideoCache.prefetchUpcoming(context, directUrls)
+                    }
+                    nextItems.filter { !it.isDirectStream && !it.sourceYouTubeUrl.isNullOrBlank() }.forEach { nextYt ->
+                        if (!ytDetailsCache.containsKey(nextYt.id)) {
+                            scope.launch {
+                                YouTubeExtractorService.extractPlaybackDetails(nextYt.sourceYouTubeUrl!!)
+                                    .onSuccess { ytDetailsCache[nextYt.id] = it }
+                            }
+                        }
+                    }
 
-                    if (!isLoadingMore && idx >= videos.size - 3) {
+                    if (!isLoadingMore && idx >= videos.size - 3 && selectedTopic.id == "vn_trend") {
                         loadFeed(append = true)
                     }
                 }
@@ -398,7 +452,6 @@ fun TikTokFeedScreen(
                                 }
                             }
                     ) {
-                        // Hardware-accelerated TextureView moves seamlessly with VerticalPager at 60-120 FPS!
                         if (isSettledPage) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
@@ -420,7 +473,6 @@ fun TikTokFeedScreen(
                             )
                         }
 
-                        // Hold crisp cover thumbnail over TextureView until Frame 1 renders (zero black flash!)
                         val showCover = !isSettledPage || !firstFrameRendered
                         if (showCover) {
                             AsyncImage(
@@ -430,13 +482,10 @@ fun TikTokFeedScreen(
                                     .build(),
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .alpha(1f)
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
 
-                        // Subtle top & bottom dark scrims
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -487,7 +536,7 @@ fun TikTokFeedScreen(
                             }
                         }
 
-                        // Right-side TikTok action rail
+                        // Right-side vertical action rail
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
@@ -495,18 +544,22 @@ fun TikTokFeedScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(13.dp)
                         ) {
-                            TikTokRailButton(
-                                icon = Icons.Filled.Favorite,
-                                label = TikTokExtractor.formatCompactCount(item.likeCount),
-                                tint = TubeCrimson,
-                                onClick = {}
-                            )
-                            TikTokRailButton(
-                                icon = Icons.AutoMirrored.Filled.Comment,
-                                label = TikTokExtractor.formatCompactCount(item.commentCount),
-                                tint = Color.White,
-                                onClick = {}
-                            )
+                            if (item.likeCount > 0L) {
+                                TikTokRailButton(
+                                    icon = Icons.Filled.Favorite,
+                                    label = TikTokExtractor.formatCompactCount(item.likeCount),
+                                    tint = TubeCrimson,
+                                    onClick = {}
+                                )
+                            }
+                            if (item.commentCount > 0L) {
+                                TikTokRailButton(
+                                    icon = Icons.AutoMirrored.Filled.Comment,
+                                    label = TikTokExtractor.formatCompactCount(item.commentCount),
+                                    tint = Color.White,
+                                    onClick = {}
+                                )
+                            }
                             val boostText = when {
                                 audioBoostMb <= 0 -> "0 dB"
                                 audioBoostMb == 450 -> "+4.5dB"
@@ -531,39 +584,47 @@ fun TikTokFeedScreen(
                                 label = "Tải MP4",
                                 tint = Color.White,
                                 onClick = {
-                                    val q = YtQualityOption(
-                                        id = "tiktok_dl_${item.id}",
-                                        label = "TikTok HD",
-                                        height = 1080,
-                                        videoUrl = item.bestDownloadUrl,
-                                        audioUrl = null,
-                                        isHls = false
-                                    )
-                                    val d = YtPlaybackDetails(
-                                        url = "https://www.tiktok.com/@${item.authorUniqueId}/video/${item.id}",
-                                        title = item.title.ifBlank { "TikTok @${item.authorUniqueId}" },
-                                        channelName = "@${item.authorUniqueId}",
-                                        channelUrl = null,
-                                        channelAvatarUrl = item.authorAvatarUrl,
-                                        thumbnailUrl = item.coverUrl,
-                                        durationSeconds = item.durationSeconds,
-                                        viewCount = item.playCount,
-                                        likeCount = item.likeCount,
-                                        uploadDateText = "",
-                                        description = "",
-                                        isLive = false,
-                                        qualities = listOf(q),
-                                        defaultQualityIndex = 0,
-                                        relatedVideos = emptyList()
-                                    )
-                                    OfflineDownloadManager.startDownload(context, d, q)
+                                    if (item.isDirectStream) {
+                                        val q = YtQualityOption(
+                                            id = "tiktok_dl_${item.id}",
+                                            label = "TikTok HD",
+                                            height = 1080,
+                                            videoUrl = item.bestDownloadUrl,
+                                            audioUrl = null,
+                                            isHls = false
+                                        )
+                                        val d = YtPlaybackDetails(
+                                            url = "https://www.tiktok.com/@${item.authorUniqueId}/video/${item.id}",
+                                            title = item.title.ifBlank { "TikTok @${item.authorUniqueId}" },
+                                            channelName = "@${item.authorUniqueId}",
+                                            channelUrl = null,
+                                            channelAvatarUrl = item.authorAvatarUrl,
+                                            thumbnailUrl = item.coverUrl,
+                                            durationSeconds = item.durationSeconds,
+                                            viewCount = item.playCount,
+                                            likeCount = item.likeCount,
+                                            uploadDateText = "",
+                                            description = "",
+                                            isLive = false,
+                                            qualities = listOf(q),
+                                            defaultQualityIndex = 0,
+                                            relatedVideos = emptyList()
+                                        )
+                                        OfflineDownloadManager.startDownload(context, d, q)
+                                    } else {
+                                        val cachedDetails = ytDetailsCache[item.id]
+                                        val bestQ = cachedDetails?.qualities?.firstOrNull { !it.isAudioOnly && !it.isHls }
+                                        if (cachedDetails != null && bestQ != null) {
+                                            OfflineDownloadManager.startDownload(context, cachedDetails, bestQ)
+                                        }
+                                    }
                                 }
                             )
                             TikTokRailButton(
                                 icon = Icons.Filled.Refresh,
                                 label = "Mới",
                                 tint = Color.White,
-                                onClick = { rotationSeed++ }
+                                onClick = { manualRefreshCounter++ }
                             )
                         }
 
@@ -626,8 +687,9 @@ fun TikTokFeedScreen(
                                 )
                             }
 
+                            val sourceBadge = if (item.isDirectStream) "TikTok VN" else selectedTopic.label
                             Text(
-                                text = "TikTok · ${TikTokExtractor.formatCompactCount(item.playCount)} lượt xem",
+                                text = "$sourceBadge · ${TikTokExtractor.formatCompactCount(item.playCount)} lượt xem",
                                 color = Color.White.copy(alpha = 0.78f),
                                 fontSize = 11.sp
                             )
@@ -649,7 +711,7 @@ fun TikTokFeedScreen(
             }
         }
 
-        // Top floating TikTok category pills + Search button
+        // Top floating customizable VN topic chips + "+ Chủ đề" + Search icon
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -671,7 +733,7 @@ fun TikTokFeedScreen(
                                 viewingMyProfile = true
                             },
                             shape = RoundedCornerShape(14.dp),
-                            color = if (selected) Color(0xFFFE2C55) else Color.Black.copy(alpha = 0.45f)
+                            color = if (selected) Color(0xFFFE2C55) else Color.Black.copy(alpha = 0.48f)
                         ) {
                             Text(
                                 text = "@$linkedTikTokUser",
@@ -683,24 +745,51 @@ fun TikTokFeedScreen(
                         }
                     }
                 }
-                items(TikTokExtractor.categories, key = { it.id }) { cat ->
-                    val selected = activeSearchTerm == null && !viewingMyProfile && selectedCategory.id == cat.id
+                items(topics, key = { it.id }) { topic ->
+                    val selected = activeSearchTerm == null && !viewingMyProfile && selectedTopic.id == topic.id
                     Surface(
                         onClick = {
                             activeSearchTerm = null
                             viewingMyProfile = false
-                            selectedCategory = cat
+                            selectedTopicId = topic.id
                         },
                         shape = RoundedCornerShape(14.dp),
-                        color = if (selected) Color(0xFFFE2C55) else Color.Black.copy(alpha = 0.45f)
+                        color = if (selected) Color(0xFFFE2C55) else Color.Black.copy(alpha = 0.48f)
                     ) {
                         Text(
-                            text = cat.label,
+                            text = topic.label,
                             color = Color.White,
                             fontSize = 11.5.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
+                    }
+                }
+                item(key = "manage_short_topics_chip") {
+                    Surface(
+                        onClick = { showManageTopicsDialog = true },
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color.Black.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, TubeEmerald.copy(alpha = 0.85f))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = "Tùy chỉnh chủ đề",
+                                tint = TubeEmerald,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Chủ đề",
+                                color = TubeEmerald,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
@@ -717,7 +806,7 @@ fun TikTokFeedScreen(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Search,
-                    contentDescription = "Tìm TikTok",
+                    contentDescription = "Tìm video ngắn",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
                 )
@@ -725,15 +814,123 @@ fun TikTokFeedScreen(
         }
     }
 
+    if (showManageTopicsDialog) {
+        AlertDialog(
+            onDismissRequest = { showManageTopicsDialog = false },
+            title = { Text("Tùy chỉnh chủ đề Xu hướng VN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = newTopicInput,
+                            onValueChange = { newTopicInput = it },
+                            placeholder = { Text("vd: Tài chính, Lịch sử, Thể thao...") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    val added = TubeStorageRepository.addCustomShortTopic(newTopicInput)
+                                    if (added != null) {
+                                        selectedTopicId = added.id
+                                        activeSearchTerm = null
+                                        viewingMyProfile = false
+                                        newTopicInput = ""
+                                    }
+                                }
+                            )
+                        )
+                        Button(
+                            onClick = {
+                                val added = TubeStorageRepository.addCustomShortTopic(newTopicInput)
+                                if (added != null) {
+                                    selectedTopicId = added.id
+                                    activeSearchTerm = null
+                                    viewingMyProfile = false
+                                    newTopicInput = ""
+                                }
+                            },
+                            enabled = newTopicInput.isNotBlank()
+                        ) {
+                            Text("Thêm")
+                        }
+                    }
+
+                    Text(
+                        text = "Chủ đề hiện tại (${topics.size}):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 240.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(topics, key = { it.id }) { t ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = t.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (topics.size > 1) {
+                                    IconButton(
+                                        onClick = { TubeStorageRepository.removeCustomShortTopic(t.id) }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Delete,
+                                            contentDescription = "Xóa chủ đề",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showManageTopicsDialog = false }) { Text("Xong") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        TubeStorageRepository.resetShortTopicsToDefault()
+                        selectedTopicId = TubeStorageRepository.defaultShortTopics.first().id
+                    }
+                ) {
+                    Text("Khôi phục mặc định")
+                }
+            }
+        )
+    }
+
     if (showSearchDialog) {
         AlertDialog(
             onDismissRequest = { showSearchDialog = false },
-            title = { Text("Tìm video TikTok") },
+            title = { Text("Tìm video ngắn xu hướng VN") },
             text = {
                 OutlinedTextField(
                     value = draftSearch,
                     onValueChange = { draftSearch = it },
-                    placeholder = { Text("vd: hài hước, nhạc remix, review phim...") },
+                    placeholder = { Text("vd: khoa học, công nghệ, y tế, giáo dục...") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(
@@ -762,10 +959,6 @@ fun TikTokFeedScreen(
     }
 }
 
-/**
- * Applies crisp native aspect-ratio transform on TextureView (center-crop for vertical 9:16 TikToks,
- * clean fit-center for rare horizontal TikToks so videos never stretch or distort).
- */
 private fun applyAspectTransform(view: TextureView, videoW: Int, videoH: Int) {
     val viewW = view.width.toFloat()
     val viewH = view.height.toFloat()
@@ -778,14 +971,12 @@ private fun applyAspectTransform(view: TextureView, videoW: Int, videoH: Int) {
     var scaleX = 1f
     var scaleY = 1f
     if (isPortraitVideo) {
-        // Center-crop vertical videos edge-to-edge just like the official native TikTok app
         if (videoRatio > viewRatio) {
             scaleX = videoRatio / viewRatio
         } else {
             scaleY = viewRatio / videoRatio
         }
     } else {
-        // Fit horizontal videos cleanly without cropping sides
         if (videoRatio > viewRatio) {
             scaleY = viewRatio / videoRatio
         } else {

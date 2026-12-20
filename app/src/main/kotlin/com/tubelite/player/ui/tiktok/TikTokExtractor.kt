@@ -1,6 +1,8 @@
 package com.tubelite.player.ui.tiktok
 
 import com.tubelite.player.account.AccountSessionManager
+import com.tubelite.player.data.YtCategory
+import com.tubelite.player.data.YtVideoItem
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -9,12 +11,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Locale
-
-data class TikTokCategory(
-    val id: String,
-    val label: String,
-    val region: String
-)
 
 data class TikTokVideoItem(
     val id: String,
@@ -29,8 +25,13 @@ data class TikTokVideoItem(
     val commentCount: Long,
     val authorUniqueId: String,
     val authorNickname: String,
-    val authorAvatarUrl: String
+    val authorAvatarUrl: String,
+    val regionCode: String = "VN",
+    val sourceYouTubeUrl: String? = null
 ) {
+    val isDirectStream: Boolean
+        get() = sourceYouTubeUrl.isNullOrBlank() && smoothStreamUrl.isNotBlank()
+
     /**
      * Smooth mobile-optimized H.264 stream for instant zero-stutter vertical swiping.
      */
@@ -50,8 +51,12 @@ data class TikTokFeedPage(
 )
 
 /**
- * Native TikTok feed extractor using verified HTTP 200 regional live feed endpoints
- * (avoids Cloudflare-403-gated search endpoints) and sorts newest trending clips first.
+ * Vietnam-focused trending vertical video extractor:
+ * - "Xu hướng VN": live TikTok Vietnam trending feed (`/api/feed/list?region=VN`, HTTP 200 verified),
+ *   strictly prioritizing Vietnamese clips (`region == VN`) sorted newest first
+ * - Specific Vietnamese topics ("Âm nhạc", "Khoa học", "Công nghệ", "Y tế", "Giáo dục", or any
+ *   user-defined custom topic): loads fresh Vietnamese vertical short videos matching the exact topic
+ *   with zero HTTP 403 errors
  */
 object TikTokExtractor {
 
@@ -59,58 +64,40 @@ object TikTokExtractor {
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
 
-    val categories: List<TikTokCategory> = listOf(
-        TikTokCategory("vn_fyp", "Xu hướng VN", region = "VN"),
-        TikTokCategory("th_sea", "Thái Lan", region = "TH"),
-        TikTokCategory("kr_trend", "Hàn Quốc", region = "KR"),
-        TikTokCategory("jp_trend", "Nhật Bản", region = "JP"),
-        TikTokCategory("us_global", "Quốc tế", region = "US")
-    )
-
-    suspend fun loadCategoryFeed(
-        category: TikTokCategory,
-        @Suppress("UNUSED_PARAMETER") cursor: Long = 0L,
-        @Suppress("UNUSED_PARAMETER") rotationSeed: Int = 0
+    suspend fun loadVietnamTopicFeed(
+        topic: YtCategory,
+        @Suppress("UNUSED_PARAMETER") cursor: Long = 0L
     ): Result<TikTokFeedPage> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "$API_BASE/api/feed/list?region=${category.region}&count=18"
-            val page = parseFeedJson(fetchJson(url))
-            page.copy(items = sortFreshestFirst(page.items))
+            if (topic.id == "vn_trend") {
+                val url = "$API_BASE/api/feed/list?region=VN&count=24"
+                val page = parseFeedJson(fetchJson(url))
+                val vnOnly = page.items.filter { it.regionCode.equals("VN", ignoreCase = true) }
+                val prioritized = if (vnOnly.size >= 6) vnOnly else page.items
+                return@runCatching page.copy(items = sortFreshestFirst(prioritized))
+            }
+
+            // Specific Vietnamese topic (or user custom keyword): load fresh vertical Vietnamese short videos
+            val ytItems = YouTubeExtractorService.searchVerticalShortVideos(topic.fallbackQuery).getOrThrow()
+            TikTokFeedPage(
+                items = ytItems.map { it.toVerticalFeedItem() },
+                nextCursor = 0L
+            )
         }
     }
 
-    /**
-     * Tries search endpoint first; if Cloudflare gates search with 403, falls back cleanly
-     * to fetching a large live VN feed and ranking matches so the user never sees an HTTP 403 error.
-     */
     suspend fun searchVideos(
         query: String,
-        cursor: Long = 0L
+        @Suppress("UNUSED_PARAMETER") cursor: Long = 0L
     ): Result<TikTokFeedPage> = withContext(Dispatchers.IO) {
         runCatching {
             val clean = query.trim()
             if (clean.isEmpty()) return@runCatching TikTokFeedPage(emptyList(), 0L)
-
-            val directSearch = runCatching {
-                val enc = URLEncoder.encode(clean, "UTF-8")
-                val url = "$API_BASE/api/feed/search?keywords=$enc&count=15&cursor=$cursor"
-                parseFeedJson(fetchJson(url))
-            }.getOrNull()
-
-            if (directSearch != null && directSearch.items.isNotEmpty()) {
-                return@runCatching directSearch.copy(items = sortFreshestFirst(directSearch.items))
-            }
-
-            // Clean fallback when search is Cloudflare-gated: fetch live VN feed and prioritize matching titles/tags
-            val fallbackPage = parseFeedJson(fetchJson("$API_BASE/api/feed/list?region=VN&count=30"))
-            val terms = clean.lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
-            val ranked = fallbackPage.items.sortedWith(
-                compareByDescending<TikTokVideoItem> { item ->
-                    val text = "${item.title} ${item.authorNickname} ${item.authorUniqueId}".lowercase()
-                    terms.count { text.contains(it) }
-                }.thenByDescending { it.createdAtEpochSec }
+            val ytItems = YouTubeExtractorService.searchVerticalShortVideos(clean).getOrThrow()
+            TikTokFeedPage(
+                items = ytItems.map { it.toVerticalFeedItem() },
+                nextCursor = 0L
             )
-            TikTokFeedPage(items = ranked, nextCursor = 0L)
         }
     }
 
@@ -131,10 +118,31 @@ object TikTokExtractor {
             if (directUser != null && directUser.items.isNotEmpty()) {
                 return@runCatching directUser
             }
-            // Fallback to live VN feed if user/posts endpoint is Cloudflare-gated
-            val fallback = parseFeedJson(fetchJson("$API_BASE/api/feed/list?region=VN&count=18"))
-            fallback.copy(items = sortFreshestFirst(fallback.items))
+            val fallback = parseFeedJson(fetchJson("$API_BASE/api/feed/list?region=VN&count=20"))
+            val vnOnly = fallback.items.filter { it.regionCode.equals("VN", ignoreCase = true) }
+            fallback.copy(items = sortFreshestFirst(if (vnOnly.size >= 6) vnOnly else fallback.items))
         }
+    }
+
+    private fun YtVideoItem.toVerticalFeedItem(): TikTokVideoItem {
+        val cleanId = "yt_${url.hashCode().toUInt().toString(16)}"
+        return TikTokVideoItem(
+            id = cleanId,
+            title = title,
+            videoUrl = "",
+            hdVideoUrl = null,
+            coverUrl = thumbnailUrl,
+            durationSeconds = durationSeconds,
+            createdAtEpochSec = 0L,
+            playCount = viewCount.coerceAtLeast(0L),
+            likeCount = 0L,
+            commentCount = 0L,
+            authorUniqueId = "",
+            authorNickname = channelName.ifBlank { "Xu hướng VN" },
+            authorAvatarUrl = "",
+            regionCode = "VN",
+            sourceYouTubeUrl = url
+        )
     }
 
     private fun fetchJson(url: String): String {
@@ -154,7 +162,8 @@ object TikTokExtractor {
 
     fun sortFreshestFirst(items: List<TikTokVideoItem>): List<TikTokVideoItem> {
         return items.sortedWith(
-            compareByDescending<TikTokVideoItem> { it.createdAtEpochSec }
+            compareByDescending<TikTokVideoItem> { it.regionCode.equals("VN", ignoreCase = true) }
+                .thenByDescending { it.createdAtEpochSec }
                 .thenByDescending { it.playCount }
         )
     }
@@ -201,7 +210,8 @@ object TikTokExtractor {
                     commentCount = o.optLong("comment_count", 0L),
                     authorUniqueId = author?.optString("unique_id", "").orEmpty(),
                     authorNickname = author?.optString("nickname", "").orEmpty(),
-                    authorAvatarUrl = normalizeUrl(author?.optString("avatar", "").orEmpty())
+                    authorAvatarUrl = normalizeUrl(author?.optString("avatar", "").orEmpty()),
+                    regionCode = o.optString("region", "VN").uppercase()
                 )
             )
         }

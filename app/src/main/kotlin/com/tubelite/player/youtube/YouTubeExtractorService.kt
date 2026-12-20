@@ -168,16 +168,44 @@ object YouTubeExtractorService {
         val hasYear = Regex("\\b20\\d{2}\\b").containsMatchIn(base)
         return when (category.id) {
             "trending" -> "thịnh hành việt nam mới nhất $year"
+            "music" -> "nhạc trẻ việt hot trending $year"
+            "science" -> "khoa học khám phá kiến thức mới nhất $year"
+            "tech" -> "đánh giá công nghệ ai mới nhất $year"
+            "health" -> "y tế sức khỏe bác sĩ khuyên mới nhất $year"
+            "education" -> "giáo dục kiến thức kỹ năng hay $year"
             "new_movies" -> "phim mới thuyết minh full $year"
             "xuyen_khong" -> "review phim xuyên không cổ trang mới nhất $year"
-            "music" -> "nhạc trẻ việt hot trending $year"
             "gaming" -> "gaming liên quân mới nhất $year"
             "news" -> "tin tức thời sự việt nam hôm nay"
-            "tech" -> "đánh giá công nghệ mới nhất $year"
             "podcast" -> "podcast tiếng việt mới nhất $year"
-            else -> if (hasYear || base.contains("hôm nay", ignoreCase = true)) base else "$base mới nhất $year"
+            else -> if (hasYear || base.contains("hôm nay", ignoreCase = true)) base else "$base việt nam mới nhất $year"
         }
     }
+
+    /**
+     * Fetches fresh vertical short Vietnamese videos for a specific topic (used by the vertical swipe tab).
+     */
+    suspend fun searchVerticalShortVideos(topicQuery: String): Result<List<YtVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                val year = Calendar.getInstance().get(Calendar.YEAR)
+                val clean = topicQuery.trim()
+                val primary = performVideoSearch("#shorts $clean việt nam $year")
+                val filtered = primary.filter { item ->
+                    !item.isLive && (item.url.contains("/shorts/", ignoreCase = true) || item.durationSeconds in 5L..150L)
+                }
+                val chosen = if (filtered.size >= 5) {
+                    filtered
+                } else {
+                    val backup = runCatching { performVideoSearch("$clean shorts việt nam") }.getOrDefault(emptyList())
+                    (filtered + backup.filter { !it.isLive && (it.url.contains("/shorts/", ignoreCase = true) || it.durationSeconds in 5L..180L) })
+                        .distinctBy { it.url }
+                        .ifEmpty { primary.filterNot { it.isLive } }
+                }
+                sortByTrendingFreshness(chosen)
+            }
+        }
 
     /**
      * Scores how recently a video was uploaded so fresh trending videos always rise to the top

@@ -31,18 +31,29 @@ object TubeStorageRepository {
     private const val FAVORITES_FILE = "favorite_channels.json"
     private const val OFFLINE_FILE = "offline_videos.json"
     private const val CATEGORIES_FILE = "custom_categories.json"
+    private const val SHORT_TOPICS_FILE = "custom_short_topics.json"
     private const val MAX_HISTORY_ITEMS = 300
     const val DEFAULT_AUDIO_BOOST_MB = 450 // +4.5 dB matches official YouTube loudness cleanly
 
     val defaultCategories: List<YtCategory> = listOf(
-        YtCategory("trending", "Thịnh hành", "nhạc trẻ mới nhất việt nam"),
+        YtCategory("trending", "Thịnh hành", "thịnh hành việt nam mới nhất"),
+        YtCategory("music", "Âm nhạc", "nhạc việt hot nhất hiện nay"),
+        YtCategory("science", "Khoa học", "khoa học khám phá kiến thức"),
+        YtCategory("tech", "Công nghệ", "đánh giá công nghệ mới nhất"),
+        YtCategory("health", "Y tế", "y tế sức khỏe bác sĩ tư vấn"),
+        YtCategory("education", "Giáo dục", "giáo dục học tập kỹ năng"),
         YtCategory("new_movies", "Phim mới", "phim mới hay nhất thuyết minh full"),
         YtCategory("xuyen_khong", "Xuyên không", "review phim xuyên không cổ trang hay nhất"),
-        YtCategory("music", "Âm nhạc", "nhạc việt hot nhất hiện nay"),
-        YtCategory("gaming", "Gaming", "liên quân mobile gaming việt nam"),
-        YtCategory("news", "Tin tức", "tin tức thời sự việt nam hôm nay"),
-        YtCategory("tech", "Công nghệ", "đánh giá công nghệ điện thoại mới"),
-        YtCategory("podcast", "Podcast", "podcast tiếng việt hay")
+        YtCategory("news", "Tin tức", "tin tức thời sự việt nam hôm nay")
+    )
+
+    val defaultShortTopics: List<YtCategory> = listOf(
+        YtCategory("vn_trend", "Xu hướng VN", "xu hướng việt nam"),
+        YtCategory("music", "Âm nhạc", "âm nhạc nhạc trẻ việt nam"),
+        YtCategory("science", "Khoa học", "khoa học khám phá thú vị"),
+        YtCategory("tech", "Công nghệ", "công nghệ điện thoại ai mới"),
+        YtCategory("health", "Y tế", "y tế sức khỏe mẹo sống khỏe"),
+        YtCategory("education", "Giáo dục", "giáo dục kiến thức bổ ích")
     )
 
     private var appContext: Context? = null
@@ -66,6 +77,9 @@ object TubeStorageRepository {
 
     private val _customCategories = MutableStateFlow<List<YtCategory>>(defaultCategories)
     val customCategories: StateFlow<List<YtCategory>> = _customCategories.asStateFlow()
+
+    private val _customShortTopics = MutableStateFlow<List<YtCategory>>(defaultShortTopics)
+    val customShortTopics: StateFlow<List<YtCategory>> = _customShortTopics.asStateFlow()
 
     private val _watchHistory = MutableStateFlow<List<WatchHistoryEntry>>(emptyList())
     val watchHistory: StateFlow<List<WatchHistoryEntry>> = _watchHistory.asStateFlow()
@@ -91,6 +105,7 @@ object TubeStorageRepository {
         loadFavoritesFromDisk()
         loadOfflineFromDisk()
         loadCategoriesFromDisk()
+        loadShortTopicsFromDisk()
     }
 
     fun setBackgroundPlaybackEnabled(enabled: Boolean) {
@@ -162,6 +177,47 @@ object TubeStorageRepository {
     fun resetCategoriesToDefault() {
         _customCategories.value = defaultCategories
         saveCategoriesToDiskAsync(defaultCategories)
+    }
+
+    // --- Customizable Vietnam Trending Short Topics (TikTok / Video ngắn tab) ---
+
+    fun addCustomShortTopic(label: String, query: String = label): YtCategory? {
+        val cleanLabel = label.trim()
+        val cleanQuery = query.trim().ifBlank { cleanLabel }
+        if (cleanLabel.isEmpty()) return null
+
+        val slug = cleanLabel.lowercase()
+            .replace(Regex("[^a-z0-9\\p{L}]+"), "_")
+            .trim('_')
+            .ifBlank { "topic" }
+        val newTopic = YtCategory(
+            id = "short_${slug}_${System.currentTimeMillis() % 100000}",
+            label = cleanLabel,
+            fallbackQuery = cleanQuery
+        )
+
+        val updated = _customShortTopics.updateAndGet { list ->
+            if (list.any { it.label.equals(cleanLabel, ignoreCase = true) }) {
+                list
+            } else {
+                list + newTopic
+            }
+        }
+        saveShortTopicsToDiskAsync(updated)
+        return newTopic
+    }
+
+    fun removeCustomShortTopic(topicId: String) {
+        val updated = _customShortTopics.updateAndGet { list ->
+            val filtered = list.filterNot { it.id == topicId }
+            filtered.ifEmpty { listOf(defaultShortTopics.first()) }
+        }
+        saveShortTopicsToDiskAsync(updated)
+    }
+
+    fun resetShortTopicsToDefault() {
+        _customShortTopics.value = defaultShortTopics
+        saveShortTopicsToDiskAsync(defaultShortTopics)
     }
 
     fun getOfflineDirectory(context: Context): File {
@@ -500,6 +556,50 @@ object TubeStorageRepository {
                     )
                 }
                 File(ctx.filesDir, CATEGORIES_FILE).writeText(arr.toString())
+            }
+        }
+    }
+
+    private fun loadShortTopicsFromDisk() {
+        val ctx = appContext ?: return
+        val file = File(ctx.filesDir, SHORT_TOPICS_FILE)
+        if (!file.exists()) {
+            _customShortTopics.value = defaultShortTopics
+            return
+        }
+        runCatching {
+            val arr = JSONArray(file.readText())
+            val list = ArrayList<YtCategory>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val id = o.optString("id", "").trim()
+                val label = o.optString("label", "").trim()
+                val query = o.optString("fallbackQuery", label).trim()
+                if (id.isNotEmpty() && label.isNotEmpty()) {
+                    list.add(YtCategory(id = id, label = label, fallbackQuery = query))
+                }
+            }
+            if (list.isNotEmpty()) {
+                _customShortTopics.value = list
+            }
+        }
+    }
+
+    private fun saveShortTopicsToDiskAsync(list: List<YtCategory>) {
+        val ctx = appContext ?: return
+        diskExecutor.execute {
+            runCatching {
+                val arr = JSONArray()
+                for (c in list) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", c.id)
+                            put("label", c.label)
+                            put("fallbackQuery", c.fallbackQuery)
+                        }
+                    )
+                }
+                File(ctx.filesDir, SHORT_TOPICS_FILE).writeText(arr.toString())
             }
         }
     }
