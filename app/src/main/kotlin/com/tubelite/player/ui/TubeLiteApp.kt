@@ -1,0 +1,288 @@
+package com.tubelite.player.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.tubelite.player.data.OfflineVideoItem
+import com.tubelite.player.data.YtPlaybackDetails
+import com.tubelite.player.data.YtQualityOption
+import com.tubelite.player.data.YtVideoItem
+import com.tubelite.player.ota.OtaUpdateManager
+import com.tubelite.player.player.TubePlaybackService
+import com.tubelite.player.ui.channels.FavoriteChannelsScreen
+import com.tubelite.player.ui.components.MiniPlayerBar
+import com.tubelite.player.ui.history.WatchHistoryScreen
+import com.tubelite.player.ui.home.HomeFeedScreen
+import com.tubelite.player.ui.offline.OfflineDownloadsScreen
+import com.tubelite.player.ui.watch.WatchVideoScreen
+import com.tubelite.player.youtube.YouTubeExtractorService
+import kotlinx.coroutines.launch
+
+private data class TubeNavTab(
+    val label: String,
+    val icon: ImageVector
+)
+
+@Composable
+fun TubeLiteApp() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val tabs = listOf(
+        TubeNavTab("Khám phá", Icons.Filled.Explore),
+        TubeNavTab("Kênh", Icons.Filled.Favorite),
+        TubeNavTab("Offline", Icons.Filled.DownloadDone),
+        TubeNavTab("Lịch sử", Icons.Filled.History)
+    )
+
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var homeBarsVisible by remember { mutableStateOf(true) }
+
+    // Shared Watch screen state (persists seamlessly when minimized to MiniPlayer!)
+    var isWatchScreenOpen by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(false) }
+    var currentVideoUrl by remember { mutableStateOf<String?>(null) }
+    var onlineDetails by remember { mutableStateOf<YtPlaybackDetails?>(null) }
+    var offlineItem by remember { mutableStateOf<OfflineVideoItem?>(null) }
+    var isLoadingWatch by remember { mutableStateOf(false) }
+    var watchError by remember { mutableStateOf<String?>(null) }
+    var selectedQualityIndex by remember { mutableIntStateOf(0) }
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+
+    val nowPlaying by TubePlaybackService.nowPlaying.collectAsState()
+    val isPlaying by TubePlaybackService.isPlaying.collectAsState()
+
+    // Request notification permission once on Android 13+ for lockscreen media controls
+    val notifLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* optional */ }
+
+    LaunchedEffect(Unit) {
+        TubePlaybackService.ensureSessionConnected(context)
+        OtaUpdateManager.autoCheckIfDue(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    // Save watch progress & cut video decoding when backgrounded; re-enable video smoothly on foreground!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> TubePlaybackService.onAppBackgrounded()
+                Lifecycle.Event.ON_START -> TubePlaybackService.onAppForegrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun openOnlineVideo(video: YtVideoItem) {
+        isWatchScreenOpen = true
+        currentVideoUrl = video.url
+        offlineItem = null
+        watchError = null
+        TubePlaybackService.clearError()
+
+        // If this exact video is already playing in background, just reopen the watch screen instantly!
+        if (onlineDetails?.url == video.url && nowPlaying?.videoUrl == video.url) {
+            return
+        }
+
+        onlineDetails = null
+        isLoadingWatch = true
+
+        scope.launch {
+            val res = YouTubeExtractorService.extractPlaybackDetails(video.url)
+            res.onSuccess { details ->
+                onlineDetails = details
+                selectedQualityIndex = details.defaultQualityIndex
+                val q = details.qualities[details.defaultQualityIndex]
+                TubePlaybackService.playOnline(
+                    context = context,
+                    details = details,
+                    quality = q,
+                    speed = playbackSpeed
+                )
+            }.onFailure { err ->
+                watchError = err.message ?: "Không thể tải luồng phát cho video này."
+            }
+            isLoadingWatch = false
+        }
+    }
+
+    fun openOfflineVideo(item: OfflineVideoItem) {
+        isWatchScreenOpen = true
+        currentVideoUrl = item.videoUrl
+        onlineDetails = null
+        offlineItem = item
+        isLoadingWatch = false
+        watchError = null
+        TubePlaybackService.clearError()
+        TubePlaybackService.playOffline(context, item, speed = playbackSpeed)
+    }
+
+    val showBottomBar = !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        bottomBar = {
+            Column {
+                // Show persistent swipe-to-dismiss Mini-Player when playing in background
+                val activeMeta = nowPlaying
+                if (!isWatchScreenOpen && !isFullscreen && activeMeta != null) {
+                    key(activeMeta.videoUrl) {
+                        MiniPlayerBar(
+                            meta = activeMeta,
+                            isPlaying = isPlaying,
+                            onTogglePlayPause = { TubePlaybackService.togglePlayPause() },
+                            onOpenWatch = { isWatchScreenOpen = true },
+                            onDismiss = {
+                                TubePlaybackService.stopAndClear()
+                                onlineDetails = null
+                                offlineItem = null
+                                currentVideoUrl = null
+                            }
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = showBottomBar,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    NavigationBar {
+                        tabs.forEachIndexed { index, tab ->
+                            NavigationBarItem(
+                                selected = selectedTab == index,
+                                onClick = {
+                                    selectedTab = index
+                                    if (index != 0) homeBarsVisible = true
+                                },
+                                icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label, maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        val contentModifier = if (isFullscreen) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        }
+
+        if (isWatchScreenOpen) {
+            WatchVideoScreen(
+                onlineDetails = onlineDetails,
+                offlineItem = offlineItem,
+                isLoading = isLoadingWatch,
+                loadError = watchError,
+                selectedQualityIndex = selectedQualityIndex,
+                playbackSpeed = playbackSpeed,
+                isFullscreen = isFullscreen,
+                onFullscreenChange = { isFullscreen = it },
+                onSelectQuality = { idx, q: YtQualityOption ->
+                    selectedQualityIndex = idx
+                    onlineDetails?.let { d ->
+                        TubePlaybackService.playOnline(
+                            context = context,
+                            details = d,
+                            quality = q,
+                            speed = playbackSpeed
+                        )
+                    }
+                },
+                onSelectSpeed = { sp ->
+                    playbackSpeed = sp
+                    TubePlaybackService.setPlaybackSpeed(sp)
+                },
+                onOpenRelatedVideo = { openOnlineVideo(it) },
+                onRetry = {
+                    val url = currentVideoUrl ?: return@WatchVideoScreen
+                    openOnlineVideo(YtVideoItem(url, "", "", null, "", 0, 0, "", false))
+                },
+                onMinimize = {
+                    isWatchScreenOpen = false
+                    isFullscreen = false
+                },
+                modifier = contentModifier
+            )
+        } else {
+            when (selectedTab) {
+                0 -> HomeFeedScreen(
+                    barsVisible = homeBarsVisible,
+                    onBarsVisibleChange = { homeBarsVisible = it },
+                    onOpenVideo = { openOnlineVideo(it) },
+                    onOpenSettingsTab = { selectedTab = 3 },
+                    modifier = contentModifier
+                )
+                1 -> FavoriteChannelsScreen(
+                    onOpenVideo = { openOnlineVideo(it) },
+                    modifier = contentModifier
+                )
+                2 -> OfflineDownloadsScreen(
+                    onPlayOffline = { openOfflineVideo(it) },
+                    modifier = contentModifier
+                )
+                3 -> WatchHistoryScreen(
+                    onOpenVideo = { openOnlineVideo(it) },
+                    modifier = contentModifier
+                )
+            }
+        }
+    }
+}

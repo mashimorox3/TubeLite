@@ -1,0 +1,354 @@
+package com.tubelite.player.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.updateAndGet
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * Pure local persistence (no Google/YouTube account login required) for:
+ * - Watch history & exact resume timestamps per video
+ * - Favorite channels (subscriptions)
+ * - Downloaded offline videos & audio files
+ * - Background playback preference
+ */
+object TubeStorageRepository {
+
+    private const val PREFS_NAME = "tubelite_prefs"
+    private const val KEY_BG_PLAYBACK = "background_playback_enabled"
+    private const val HISTORY_FILE = "watch_history.json"
+    private const val FAVORITES_FILE = "favorite_channels.json"
+    private const val OFFLINE_FILE = "offline_videos.json"
+    private const val MAX_HISTORY_ITEMS = 300
+
+    private var appContext: Context? = null
+    private lateinit var prefs: SharedPreferences
+
+    // Dedicated single background thread for JSON persistence (ZERO Main-thread disk blocking!)
+    private val diskExecutor = Executors.newSingleThreadExecutor()
+    private val progressLookup = ConcurrentHashMap<String, Float>()
+
+    private val _backgroundPlaybackEnabled = MutableStateFlow(true)
+    val backgroundPlaybackEnabled: StateFlow<Boolean> = _backgroundPlaybackEnabled.asStateFlow()
+
+    private val _watchHistory = MutableStateFlow<List<WatchHistoryEntry>>(emptyList())
+    val watchHistory: StateFlow<List<WatchHistoryEntry>> = _watchHistory.asStateFlow()
+
+    private val _favoriteChannels = MutableStateFlow<List<FavoriteChannel>>(emptyList())
+    val favoriteChannels: StateFlow<List<FavoriteChannel>> = _favoriteChannels.asStateFlow()
+
+    private val _offlineVideos = MutableStateFlow<List<OfflineVideoItem>>(emptyList())
+    val offlineVideos: StateFlow<List<OfflineVideoItem>> = _offlineVideos.asStateFlow()
+
+    @Synchronized
+    fun init(context: Context) {
+        if (appContext != null) return
+        val app = context.applicationContext
+        appContext = app
+        prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        _backgroundPlaybackEnabled.value = prefs.getBoolean(KEY_BG_PLAYBACK, true)
+
+        loadHistoryFromDisk()
+        loadFavoritesFromDisk()
+        loadOfflineFromDisk()
+    }
+
+    fun setBackgroundPlaybackEnabled(enabled: Boolean) {
+        _backgroundPlaybackEnabled.value = enabled
+        if (::prefs.isInitialized) {
+            prefs.edit().putBoolean(KEY_BG_PLAYBACK, enabled).apply()
+        }
+    }
+
+    fun getOfflineDirectory(context: Context): File {
+        val dir = File(context.applicationContext.filesDir, "offline")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    // --- Watch History & Resume Position ---
+
+    fun recordWatchProgress(
+        url: String,
+        title: String,
+        channelName: String,
+        channelUrl: String?,
+        thumbnailUrl: String,
+        durationSeconds: Long,
+        positionMs: Long
+    ) {
+        if (url.isBlank()) return
+        val now = System.currentTimeMillis()
+        val cleanPos = positionMs.coerceAtLeast(0L)
+
+        val updated = _watchHistory.updateAndGet { current ->
+            val prev = current.firstOrNull { it.url == url }
+            val entry = WatchHistoryEntry(
+                url = url,
+                title = title.ifBlank { prev?.title ?: "Video" },
+                channelName = channelName.ifBlank { prev?.channelName ?: "" },
+                channelUrl = channelUrl ?: prev?.channelUrl,
+                thumbnailUrl = thumbnailUrl.ifBlank { prev?.thumbnailUrl ?: "" },
+                durationSeconds = if (durationSeconds > 0L) durationSeconds else (prev?.durationSeconds ?: 0L),
+                lastPositionMs = cleanPos,
+                watchedAtMillis = now
+            )
+            val filtered = current.filterNot { it.url == url }
+            (listOf(entry) + filtered).take(MAX_HISTORY_ITEMS)
+        }
+        updated.firstOrNull()?.let { progressLookup[it.url] = it.progressFraction }
+        saveHistoryToDiskAsync(updated)
+    }
+
+    fun getResumePositionMs(url: String): Long {
+        val entry = _watchHistory.value.firstOrNull { it.url == url } ?: return 0L
+        if (entry.lastPositionMs < 3_000L) return 0L
+        // If user already finished within last 10 seconds of the video, restart from 0
+        val totalMs = entry.durationSeconds * 1000L
+        if (totalMs > 20_000L && entry.lastPositionMs >= totalMs - 10_000L) {
+            return 0L
+        }
+        return entry.lastPositionMs
+    }
+
+    fun getProgressFraction(url: String): Float {
+        return progressLookup[url] ?: 0f
+    }
+
+    fun removeHistoryItem(url: String) {
+        progressLookup.remove(url)
+        val updated = _watchHistory.updateAndGet { list -> list.filterNot { it.url == url } }
+        saveHistoryToDiskAsync(updated)
+    }
+
+    fun clearHistory() {
+        progressLookup.clear()
+        _watchHistory.value = emptyList()
+        saveHistoryToDiskAsync(emptyList())
+    }
+
+    // --- Favorite Channels ---
+
+    fun isFavoriteChannel(channelUrl: String?): Boolean {
+        if (channelUrl.isNullOrBlank()) return false
+        return _favoriteChannels.value.any { it.channelUrl == channelUrl }
+    }
+
+    fun toggleFavoriteChannel(
+        channelUrl: String,
+        channelName: String,
+        avatarUrl: String?,
+        subscriberText: String = ""
+    ): Boolean {
+        if (channelUrl.isBlank()) return false
+        var added = false
+        val updated = _favoriteChannels.updateAndGet { list ->
+            if (list.any { it.channelUrl == channelUrl }) {
+                added = false
+                list.filterNot { it.channelUrl == channelUrl }
+            } else {
+                added = true
+                listOf(
+                    FavoriteChannel(
+                        channelUrl = channelUrl,
+                        channelName = channelName.ifBlank { "Kênh YouTube" },
+                        avatarUrl = avatarUrl,
+                        subscriberText = subscriberText,
+                        addedAtMillis = System.currentTimeMillis()
+                    )
+                ) + list
+            }
+        }
+        saveFavoritesToDisk(updated)
+        return added
+    }
+
+    fun removeFavoriteChannel(channelUrl: String) {
+        val updated = _favoriteChannels.updateAndGet { list -> list.filterNot { it.channelUrl == channelUrl } }
+        saveFavoritesToDisk(updated)
+    }
+
+    // --- Offline Videos ---
+
+    fun addOfflineVideo(item: OfflineVideoItem) {
+        val updated = _offlineVideos.updateAndGet { list ->
+            listOf(item) + list.filterNot { it.id == item.id }
+        }
+        saveOfflineToDisk(updated)
+    }
+
+    fun deleteOfflineVideo(id: String) {
+        val target = _offlineVideos.value.firstOrNull { it.id == id }
+        if (target != null) {
+            runCatching { File(target.filePath).delete() }
+        }
+        val updated = _offlineVideos.updateAndGet { list -> list.filterNot { it.id == id } }
+        saveOfflineToDisk(updated)
+    }
+
+    // --- Disk JSON Serialization ---
+
+    private fun loadHistoryFromDisk() {
+        val ctx = appContext ?: return
+        val file = File(ctx.filesDir, HISTORY_FILE)
+        if (!file.exists()) return
+        runCatching {
+            val arr = JSONArray(file.readText())
+            val list = ArrayList<WatchHistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    WatchHistoryEntry(
+                        url = o.getString("url"),
+                        title = o.optString("title", "Video"),
+                        channelName = o.optString("channelName", ""),
+                        channelUrl = o.optString("channelUrl").ifBlank { null },
+                        thumbnailUrl = o.optString("thumbnailUrl", ""),
+                        durationSeconds = o.optLong("durationSeconds", 0L),
+                        lastPositionMs = o.optLong("lastPositionMs", 0L),
+                        watchedAtMillis = o.optLong("watchedAtMillis", 0L)
+                    )
+                )
+            }
+            _watchHistory.value = list
+            progressLookup.clear()
+            for (h in list) {
+                progressLookup[h.url] = h.progressFraction
+            }
+        }
+    }
+
+    private fun saveHistoryToDiskAsync(list: List<WatchHistoryEntry>) {
+        val ctx = appContext ?: return
+        diskExecutor.execute {
+            runCatching {
+                val arr = JSONArray()
+                for (h in list) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("url", h.url)
+                            put("title", h.title)
+                            put("channelName", h.channelName)
+                            put("channelUrl", h.channelUrl ?: "")
+                            put("thumbnailUrl", h.thumbnailUrl)
+                            put("durationSeconds", h.durationSeconds)
+                            put("lastPositionMs", h.lastPositionMs)
+                            put("watchedAtMillis", h.watchedAtMillis)
+                        }
+                    )
+                }
+                File(ctx.filesDir, HISTORY_FILE).writeText(arr.toString())
+            }
+        }
+    }
+
+    private fun loadFavoritesFromDisk() {
+        val ctx = appContext ?: return
+        val file = File(ctx.filesDir, FAVORITES_FILE)
+        if (!file.exists()) return
+        runCatching {
+            val arr = JSONArray(file.readText())
+            val list = ArrayList<FavoriteChannel>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    FavoriteChannel(
+                        channelUrl = o.getString("channelUrl"),
+                        channelName = o.optString("channelName", "Kênh YouTube"),
+                        avatarUrl = o.optString("avatarUrl").ifBlank { null },
+                        subscriberText = o.optString("subscriberText", ""),
+                        addedAtMillis = o.optLong("addedAtMillis", 0L)
+                    )
+                )
+            }
+            _favoriteChannels.value = list
+        }
+    }
+
+    private fun saveFavoritesToDisk(list: List<FavoriteChannel>) {
+        val ctx = appContext ?: return
+        diskExecutor.execute {
+            runCatching {
+                val arr = JSONArray()
+                for (c in list) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("channelUrl", c.channelUrl)
+                            put("channelName", c.channelName)
+                            put("avatarUrl", c.avatarUrl ?: "")
+                            put("subscriberText", c.subscriberText)
+                            put("addedAtMillis", c.addedAtMillis)
+                        }
+                    )
+                }
+                File(ctx.filesDir, FAVORITES_FILE).writeText(arr.toString())
+            }
+        }
+    }
+
+    private fun loadOfflineFromDisk() {
+        val ctx = appContext ?: return
+        val file = File(ctx.filesDir, OFFLINE_FILE)
+        if (!file.exists()) return
+        runCatching {
+            val arr = JSONArray(file.readText())
+            val list = ArrayList<OfflineVideoItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val path = o.getString("filePath")
+                val f = File(path)
+                if (!f.exists() || f.length() <= 0L) continue
+                list.add(
+                    OfflineVideoItem(
+                        id = o.getString("id"),
+                        videoUrl = o.optString("videoUrl", path),
+                        title = o.optString("title", "Video Offline"),
+                        channelName = o.optString("channelName", ""),
+                        thumbnailUrl = o.optString("thumbnailUrl", ""),
+                        filePath = path,
+                        qualityLabel = o.optString("qualityLabel", "MP4"),
+                        isAudioOnly = o.optBoolean("isAudioOnly", false),
+                        durationSeconds = o.optLong("durationSeconds", 0L),
+                        fileSizeBytes = f.length(),
+                        downloadedAtMillis = o.optLong("downloadedAtMillis", 0L)
+                    )
+                )
+            }
+            _offlineVideos.value = list
+        }
+    }
+
+    private fun saveOfflineToDisk(list: List<OfflineVideoItem>) {
+        val ctx = appContext ?: return
+        diskExecutor.execute {
+            runCatching {
+                val arr = JSONArray()
+                for (v in list) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", v.id)
+                            put("videoUrl", v.videoUrl)
+                            put("title", v.title)
+                            put("channelName", v.channelName)
+                            put("thumbnailUrl", v.thumbnailUrl)
+                            put("filePath", v.filePath)
+                            put("qualityLabel", v.qualityLabel)
+                            put("isAudioOnly", v.isAudioOnly)
+                            put("durationSeconds", v.durationSeconds)
+                            put("fileSizeBytes", v.fileSizeBytes)
+                            put("downloadedAtMillis", v.downloadedAtMillis)
+                        }
+                    )
+                }
+                File(ctx.filesDir, OFFLINE_FILE).writeText(arr.toString())
+            }
+        }
+    }
+}

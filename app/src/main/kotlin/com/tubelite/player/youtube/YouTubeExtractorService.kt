@@ -1,0 +1,408 @@
+package com.tubelite.player.youtube
+
+import com.tubelite.player.data.FavoriteChannel
+import com.tubelite.player.data.YtCategory
+import com.tubelite.player.data.YtChannelSearchResult
+import com.tubelite.player.data.YtPlaybackDetails
+import com.tubelite.player.data.YtQualityOption
+import com.tubelite.player.data.YtVideoItem
+import com.tubelite.player.player.DeviceCodecHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import org.schabi.newpipe.extractor.Image
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.channel.ChannelInfo
+import org.schabi.newpipe.extractor.channel.ChannelInfoItem
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
+import org.schabi.newpipe.extractor.linkhandler.ListLinkHandler
+import org.schabi.newpipe.extractor.localization.ContentCountry
+import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
+import java.util.Locale
+
+object YouTubeExtractorService {
+
+    val categories = listOf(
+        YtCategory("trending", "Thịnh hành", "nhạc trẻ mới nhất việt nam"),
+        YtCategory("music", "Âm nhạc", "nhạc việt hot nhất hiện nay"),
+        YtCategory("gaming", "Gaming", "liên quân mobile gaming việt nam"),
+        YtCategory("news", "Tin tức", "tin tức thời sự việt nam hôm nay"),
+        YtCategory("tech", "Công nghệ", "đánh giá công nghệ điện thoại mới"),
+        YtCategory("podcast", "Podcast", "podcast tiếng việt hay")
+    )
+
+    val downloader = NewPipeOkHttpDownloader()
+
+    @Volatile
+    private var initialized = false
+
+    @Synchronized
+    fun ensureInitialized() {
+        if (initialized) return
+        NewPipe.init(
+            downloader,
+            Localization("vi", "VN"),
+            ContentCountry("VN")
+        )
+        initialized = true
+    }
+
+    suspend fun loadCategoryFeed(category: YtCategory): Result<List<YtVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                if (category.id == "trending") {
+                    val kioskItems = runCatching {
+                        val kioskExtractor = ServiceList.YouTube.kioskList.defaultKioskExtractor
+                        kioskExtractor.fetchPage()
+                        kioskExtractor.initialPage.items
+                            .filterIsInstance<StreamInfoItem>()
+                            .mapNotNull { it.toYtVideoItem() }
+                    }.getOrDefault(emptyList())
+                    if (kioskItems.isNotEmpty()) return@runCatching kioskItems
+                }
+                performVideoSearch(category.fallbackQuery)
+            }
+        }
+
+    suspend fun searchVideos(query: String): Result<List<YtVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                performVideoSearch(query.trim())
+            }
+        }
+
+    suspend fun searchChannels(query: String): Result<List<YtChannelSearchResult>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                val q = query.trim()
+                if (q.isEmpty()) return@runCatching emptyList()
+                val extractor = ServiceList.YouTube.getSearchExtractor(q, listOf("channels"), "")
+                extractor.fetchPage()
+                extractor.initialPage.items
+                    .filterIsInstance<ChannelInfoItem>()
+                    .mapNotNull { ch ->
+                        val chUrl = ch.url?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                        YtChannelSearchResult(
+                            channelUrl = chUrl,
+                            channelName = ch.name ?: "Kênh YouTube",
+                            avatarUrl = ch.thumbnails.bestUrl(),
+                            subscriberText = formatSubscribers(ch.subscriberCount)
+                        )
+                    }
+            }
+        }
+
+    suspend fun loadChannelVideos(channelUrl: String): Result<List<YtVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                val channelInfo = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
+                val videosTab: ListLinkHandler = channelInfo.tabs.firstOrNull { tab ->
+                    tab.contentFilters.any { it.equals("videos", ignoreCase = true) }
+                } ?: channelInfo.tabs.firstOrNull()
+                    ?: return@runCatching emptyList()
+
+                val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, videosTab)
+                tabInfo.relatedItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .mapNotNull {
+                        it.toYtVideoItem(
+                            fallbackChannelName = channelInfo.name,
+                            fallbackChannelUrl = channelUrl
+                        )
+                    }
+            }
+        }
+
+    suspend fun loadFavoritesCombinedFeed(channels: List<FavoriteChannel>): Result<List<YtVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (channels.isEmpty()) return@runCatching emptyList()
+                ensureInitialized()
+                coroutineScope {
+                    val lists = channels.take(10).map { ch ->
+                        async {
+                            loadChannelVideos(ch.channelUrl)
+                                .getOrDefault(emptyList())
+                                .take(6)
+                        }
+                    }.awaitAll()
+
+                    // Interleave newest videos from each channel so every favorite channel appears near top
+                    val merged = ArrayList<YtVideoItem>()
+                    val seen = HashSet<String>()
+                    val maxLen = lists.maxOfOrNull { it.size } ?: 0
+                    for (idx in 0 until maxLen) {
+                        for (chList in lists) {
+                            val item = chList.getOrNull(idx) ?: continue
+                            if (seen.add(item.url)) merged.add(item)
+                        }
+                    }
+                    merged
+                }
+            }
+        }
+
+    suspend fun getSearchSuggestions(query: String): List<String> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.length < 2) return@withContext emptyList()
+            runCatching {
+                ensureInitialized()
+                ServiceList.YouTube.suggestionExtractor.suggestionList(trimmed).take(6)
+            }.getOrDefault(emptyList())
+        }
+
+    private fun performVideoSearch(query: String): List<YtVideoItem> {
+        if (query.isBlank()) return emptyList()
+        val extractor = ServiceList.YouTube.getSearchExtractor(query)
+        extractor.fetchPage()
+        return extractor.initialPage.items
+            .filterIsInstance<StreamInfoItem>()
+            .mapNotNull { it.toYtVideoItem() }
+    }
+
+    suspend fun extractPlaybackDetails(videoUrl: String): Result<YtPlaybackDetails> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                val isLive = info.streamType == StreamType.LIVE_STREAM ||
+                    info.streamType == StreamType.AUDIO_LIVE_STREAM
+
+                val qualities = buildQualityOptions(info, isLive)
+                if (qualities.isEmpty()) {
+                    throw IllegalStateException("Không tìm thấy luồng phát khả dụng cho video này.")
+                }
+
+                // Prefer 720p video as default (sharp, low battery)
+                val defaultIdx = qualities.indexOfFirst { !it.isAudioOnly && it.height in 480..720 }
+                    .takeIf { it >= 0 } ?: 0
+
+                val related = info.relatedItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .mapNotNull { it.toYtVideoItem() }
+                    .take(20)
+
+                val descText = info.description?.content
+                    ?.replace(Regex("<[^>]*>"), " ")
+                    ?.replace(Regex("\\s+"), " ")
+                    ?.trim()
+                    .orEmpty()
+
+                YtPlaybackDetails(
+                    url = info.url,
+                    title = info.name ?: "Video YouTube",
+                    channelName = info.uploaderName ?: "",
+                    channelUrl = info.uploaderUrl?.takeIf { it.isNotBlank() },
+                    channelAvatarUrl = info.uploaderAvatars.bestUrl(),
+                    thumbnailUrl = info.thumbnails.bestUrl().orEmpty(),
+                    durationSeconds = info.duration,
+                    viewCount = info.viewCount,
+                    likeCount = info.likeCount,
+                    uploadDateText = info.textualUploadDate ?: "",
+                    description = descText,
+                    isLive = isLive,
+                    qualities = qualities,
+                    defaultQualityIndex = defaultIdx,
+                    relatedVideos = related
+                )
+            }
+        }
+
+    private fun buildQualityOptions(info: StreamInfo, isLive: Boolean): List<YtQualityOption> {
+        val result = mutableListOf<YtQualityOption>()
+        val hlsUrl = info.hlsUrl
+
+        if (isLive && !hlsUrl.isNullOrBlank()) {
+            result.add(
+                YtQualityOption(
+                    id = "hls_live",
+                    label = "Trực tiếp (Tự động)",
+                    height = 720,
+                    videoUrl = hlsUrl,
+                    isHls = true
+                )
+            )
+            return result
+        }
+
+        // Prefer M4A/AAC audio so MediaMuxer can mux cleanly with MP4 video for offline downloads
+        val bestM4aAudio: AudioStream? = info.audioStreams
+            .filter { it.isUrl && it.content.isNotBlank() && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+            .sortedWith(
+                compareByDescending<AudioStream> {
+                    it.format?.mimeType?.contains("mp4", ignoreCase = true) == true ||
+                        it.format?.suffix?.equals("m4a", ignoreCase = true) == true
+                }.thenByDescending { it.averageBitrate }
+            )
+            .firstOrNull()
+
+        val seenHeights = HashSet<Int>()
+
+        // 1. Adaptive hardware-friendly video + M4A audio (strictly prefers H.264 -> HW VP9; avoids software AV1!)
+        if (bestM4aAudio != null) {
+            val adaptive = info.videoOnlyStreams
+                .filter {
+                    it.isUrl && it.content.isNotBlank() &&
+                        it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
+                        it.height in 240..1080
+                }
+                .sortedWith(
+                    compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> { it.height }
+                        .thenByDescending { DeviceCodecHelper.scoreVideoCodec(it.codec) }
+                        // Prefer smooth, battery-friendly 30fps over 60fps for same resolution & codec
+                        .thenBy { if (it.fps >= 50) 1 else 0 }
+                )
+
+            for (vs in adaptive) {
+                val codecScore = DeviceCodecHelper.scoreVideoCodec(vs.codec)
+                // Skip software AV1 if any better resolution/stream exists
+                if (codecScore < 0 && seenHeights.isNotEmpty()) continue
+                if (seenHeights.add(vs.height)) {
+                    val fpsSuffix = if (vs.fps >= 50) "60" else ""
+                    result.add(
+                        YtQualityOption(
+                            id = "adaptive_${vs.height}_${vs.fps}",
+                            label = "${vs.height}p$fpsSuffix",
+                            height = vs.height,
+                            videoUrl = vs.content,
+                            audioUrl = bestM4aAudio.content,
+                            isHls = false
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Muxed progressive streams
+        val muxed = info.videoStreams
+            .filter {
+                it.isUrl && it.content.isNotBlank() &&
+                    it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
+                    it.height >= 144
+            }
+            .sortedByDescending { it.height }
+
+        for (vs in muxed) {
+            if (seenHeights.add(vs.height)) {
+                result.add(
+                    YtQualityOption(
+                        id = "muxed_${vs.height}",
+                        label = "${vs.height}p",
+                        height = vs.height,
+                        videoUrl = vs.content,
+                        audioUrl = null,
+                        isHls = false
+                    )
+                )
+            }
+        }
+
+        // 3. Audio-Only option (great for listening with screen off or tiny offline music download!)
+        if (bestM4aAudio != null) {
+            result.add(
+                YtQualityOption(
+                    id = "audio_only",
+                    label = "Chỉ âm thanh (${bestM4aAudio.averageBitrate}kbps)",
+                    height = 0,
+                    videoUrl = bestM4aAudio.content,
+                    audioUrl = null,
+                    isHls = false,
+                    isAudioOnly = true
+                )
+            )
+        }
+
+        if (result.isEmpty() && !hlsUrl.isNullOrBlank()) {
+            result.add(
+                YtQualityOption(
+                    id = "hls_vod",
+                    label = "Tự động (HLS)",
+                    height = 720,
+                    videoUrl = hlsUrl,
+                    isHls = true
+                )
+            )
+        }
+
+        return result.sortedWith(compareBy<YtQualityOption> { it.isAudioOnly }.thenByDescending { it.height })
+    }
+
+    private fun StreamInfoItem.toYtVideoItem(
+        fallbackChannelName: String? = null,
+        fallbackChannelUrl: String? = null
+    ): YtVideoItem? {
+        val videoUrl = url?.takeIf { it.isNotBlank() } ?: return null
+        val thumb = thumbnails.bestUrl().orEmpty()
+        val live = streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM
+        return YtVideoItem(
+            url = videoUrl,
+            title = name ?: "Video",
+            channelName = uploaderName?.takeIf { it.isNotBlank() } ?: fallbackChannelName.orEmpty(),
+            channelUrl = uploaderUrl?.takeIf { it.isNotBlank() } ?: fallbackChannelUrl,
+            thumbnailUrl = thumb,
+            durationSeconds = duration,
+            viewCount = viewCount,
+            uploadDateText = textualUploadDate ?: "",
+            isLive = live
+        )
+    }
+
+    private fun List<Image>?.bestUrl(): String? {
+        if (this.isNullOrEmpty()) return null
+        return this.maxByOrNull { it.width * it.height }?.url ?: this.lastOrNull()?.url
+    }
+
+    fun formatDuration(seconds: Long): String {
+        if (seconds <= 0L) return ""
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return if (h > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%d:%02d", m, s)
+        }
+    }
+
+    fun formatViews(views: Long): String {
+        if (views < 0L) return ""
+        return when {
+            views >= 1_000_000_000L -> String.format(Locale.US, "%.1f tỷ lượt xem", views / 1_000_000_000.0)
+            views >= 1_000_000L -> String.format(Locale.US, "%.1f Tr lượt xem", views / 1_000_000.0)
+            views >= 1_000L -> String.format(Locale.US, "%.1f N lượt xem", views / 1_000.0)
+            else -> "$views lượt xem"
+        }
+    }
+
+    fun formatSubscribers(count: Long): String {
+        if (count < 0L) return ""
+        return when {
+            count >= 1_000_000L -> String.format(Locale.US, "%.1f Tr người đăng ký", count / 1_000_000.0)
+            count >= 1_000L -> String.format(Locale.US, "%.1f N người đăng ký", count / 1_000.0)
+            else -> "$count người đăng ký"
+        }
+    }
+
+    fun formatFileSize(bytes: Long): String {
+        if (bytes <= 0L) return "0 MB"
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 1024.0) {
+            String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        } else {
+            String.format(Locale.US, "%.1f MB", mb)
+        }
+    }
+}
