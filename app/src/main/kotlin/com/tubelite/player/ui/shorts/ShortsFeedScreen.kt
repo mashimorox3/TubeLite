@@ -1,5 +1,9 @@
 package com.tubelite.player.ui.shorts
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -66,11 +70,18 @@ import com.tubelite.player.data.YtVideoItem
 import com.tubelite.player.download.OfflineDownloadManager
 import com.tubelite.player.player.ShortsPlayerSurface
 import com.tubelite.player.player.TubePlaybackService
+import com.tubelite.player.player.shouldKeepScreenAwake
 import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private tailrec fun Context.findShortsActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findShortsActivity()
+    else -> null
+}
 
 @Composable
 fun ShortsFeedScreen(
@@ -78,13 +89,34 @@ fun ShortsFeedScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findShortsActivity() }
     val scope = rememberCoroutineScope()
 
     val favorites by TubeStorageRepository.favoriteChannels.collectAsState()
     val audioBoostMb by TubeStorageRepository.audioBoostMb.collectAsState()
     val isPlaying by TubePlaybackService.isPlaying.collectAsState()
+    val isBuffering by TubePlaybackService.isBuffering.collectAsState()
     val activePlayer by TubePlaybackService.activePlayer.collectAsState()
     val downloadMsg by OfflineDownloadManager.lastMessage.collectAsState()
+
+    val keepScreenAwake = shouldKeepScreenAwake(
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isFullscreen = false,
+        isAudioOnly = false
+    )
+
+    DisposableEffect(activity, keepScreenAwake) {
+        val win = activity?.window
+        if (keepScreenAwake) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     var shorts by remember { mutableStateOf<List<YtVideoItem>>(emptyList()) }
     var batchIndex by remember { mutableIntStateOf(0) }

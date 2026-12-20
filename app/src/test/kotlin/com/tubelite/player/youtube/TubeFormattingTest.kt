@@ -11,6 +11,7 @@ import com.tubelite.player.player.DeviceCodecHelper
 import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
+import com.tubelite.player.player.shouldKeepScreenAwake
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -186,5 +187,16 @@ class TubeFormattingTest {
         // Cellular buffer must stay strictly smaller than Wi-Fi buffer to save mobile data
         assertTrue(SmartNetworkLoadControl.CELLULAR_MAX_BUFFER_MS < SmartNetworkLoadControl.WIFI_MAX_BUFFER_MS)
         assertTrue(SmartNetworkLoadControl.CELLULAR_MAX_BUFFER_MS <= 10_000)
+    }
+
+    @Test
+    fun keepsScreenAwakeDuringNormalVideoPlaybackButAllowsSleepWhenPausedOrAudioOnly() {
+        // Normal (non-fullscreen) active video playback MUST keep screen awake!
+        assertTrue(shouldKeepScreenAwake(isPlaying = true, isBuffering = false, isFullscreen = false, isAudioOnly = false))
+        assertTrue(shouldKeepScreenAwake(isPlaying = false, isBuffering = true, isFullscreen = false, isAudioOnly = false))
+        // Paused in normal mode -> allow screen to sleep to save battery
+        assertFalse(shouldKeepScreenAwake(isPlaying = false, isBuffering = false, isFullscreen = false, isAudioOnly = false))
+        // Audio-only mode -> never force screen awake
+        assertFalse(shouldKeepScreenAwake(isPlaying = true, isBuffering = false, isFullscreen = false, isAudioOnly = true))
     }
 }

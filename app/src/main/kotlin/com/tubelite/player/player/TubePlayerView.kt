@@ -32,9 +32,19 @@ fun TubePlayerSurface(
     modifier: Modifier = Modifier
 ) {
     val player by TubePlaybackService.activePlayer.collectAsState()
+    val isPlaying by TubePlaybackService.isPlaying.collectAsState()
     val isBuffering by TubePlaybackService.isBuffering.collectAsState()
+    val nowPlaying by TubePlaybackService.nowPlaying.collectAsState()
     val latestFullscreen by rememberUpdatedState(isFullscreen)
     val latestOnToggle by rememberUpdatedState(onToggleFullscreen)
+
+    val isAudioOnly = nowPlaying?.qualityLabel?.contains("Chỉ âm thanh", ignoreCase = true) == true
+    val keepAwake = shouldKeepScreenAwake(
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isFullscreen = isFullscreen,
+        isAudioOnly = isAudioOnly
+    )
 
     val boxModifier = if (isFullscreen) {
         modifier
@@ -73,7 +83,7 @@ fun TubePlayerSurface(
                 if (view.player !== player) {
                     view.player = player
                 }
-                view.keepScreenOn = isFullscreen
+                view.keepScreenOn = keepAwake
             }
         )
 
@@ -81,6 +91,16 @@ fun TubePlayerSurface(
             CircularProgressIndicator(color = Color.White)
         }
     }
+}
+
+fun shouldKeepScreenAwake(
+    isPlaying: Boolean,
+    isBuffering: Boolean,
+    isFullscreen: Boolean,
+    isAudioOnly: Boolean
+): Boolean {
+    if (isAudioOnly) return false
+    return isPlaying || isBuffering || isFullscreen
 }
 
 /**
@@ -92,7 +112,14 @@ fun ShortsPlayerSurface(
     modifier: Modifier = Modifier
 ) {
     val player by TubePlaybackService.activePlayer.collectAsState()
+    val isPlaying by TubePlaybackService.isPlaying.collectAsState()
     val isBuffering by TubePlaybackService.isBuffering.collectAsState()
+    val keepAwake = shouldKeepScreenAwake(
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isFullscreen = false,
+        isAudioOnly = false
+    )
 
     Box(
         modifier = modifier
@@ -111,7 +138,7 @@ fun ShortsPlayerSurface(
                     useController = false
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                    keepScreenOn = true
+                    keepScreenOn = keepAwake
                     this.player = player
                 }
             },
@@ -119,6 +146,7 @@ fun ShortsPlayerSurface(
                 if (view.player !== player) {
                     view.player = player
                 }
+                view.keepScreenOn = keepAwake
             }
         )
 

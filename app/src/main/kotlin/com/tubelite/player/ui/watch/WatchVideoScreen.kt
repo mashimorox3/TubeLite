@@ -82,6 +82,7 @@ import com.tubelite.player.data.YtVideoItem
 import com.tubelite.player.download.OfflineDownloadManager
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.TubePlayerSurface
+import com.tubelite.player.player.shouldKeepScreenAwake
 import com.tubelite.player.ui.components.CompactVideoRow
 import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
@@ -118,6 +119,8 @@ fun WatchVideoScreen(
     val activity = remember(context) { context.findActivity() }
 
     val nowPlaying by TubePlaybackService.nowPlaying.collectAsState()
+    val isPlaying by TubePlaybackService.isPlaying.collectAsState()
+    val isBuffering by TubePlaybackService.isBuffering.collectAsState()
     val playerError by TubePlaybackService.playerError.collectAsState()
     val isPortraitVideo by TubePlaybackService.isPortraitVideo.collectAsState()
     val favorites by TubeStorageRepository.favoriteChannels.collectAsState()
@@ -136,7 +139,6 @@ fun WatchVideoScreen(
         val act = activity ?: return
         val controller = WindowCompat.getInsetsController(act.window, act.window.decorView)
         if (enter) {
-            act.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val attrs = act.window.attributes
                 attrs.layoutInDisplayCutoutMode =
@@ -156,7 +158,6 @@ fun WatchVideoScreen(
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
         } else {
-            act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val attrs = act.window.attributes
                 attrs.layoutInDisplayCutoutMode =
@@ -165,6 +166,28 @@ fun WatchVideoScreen(
             }
             controller.show(WindowInsetsCompat.Type.systemBars())
             act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    val activeQuality = onlineDetails?.qualities?.getOrNull(selectedQualityIndex)
+    val isAudioOnly = activeQuality?.isAudioOnly == true || offlineItem?.isAudioOnly == true
+    val keepScreenAwake = shouldKeepScreenAwake(
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isFullscreen = isFullscreen,
+        isAudioOnly = isAudioOnly
+    )
+
+    // Keep screen awake whenever video is playing (normal mode OR fullscreen), release when paused/audio-only/exited
+    DisposableEffect(activity, keepScreenAwake) {
+        val win = activity?.window
+        if (keepScreenAwake) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -210,7 +233,6 @@ fun WatchVideoScreen(
         return
     }
 
-    val activeQuality = onlineDetails?.qualities?.getOrNull(selectedQualityIndex)
     val title = onlineDetails?.title ?: offlineItem?.title ?: nowPlaying?.title ?: "Đang tải..."
     val channelName = onlineDetails?.channelName ?: offlineItem?.channelName ?: nowPlaying?.channelName ?: ""
     val channelUrl = onlineDetails?.channelUrl ?: nowPlaying?.channelUrl
