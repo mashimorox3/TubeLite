@@ -15,6 +15,7 @@ import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.shouldKeepScreenAwake
 import com.tubelite.player.ui.tiktok.TikTokExtractor
+import com.tubelite.player.ui.vault.AntiDpiSocketFactory
 import com.tubelite.player.ui.vault.PrivateHubExtractor
 import com.tubelite.player.ui.vault.PrivateVaultFilter
 import com.tubelite.player.ui.vault.VaultNetworkClient
@@ -345,5 +346,21 @@ class TubeFormattingTest {
         assertFalse(VaultPasscodeManager.isValidPin("abcd"))
         assertEquals(VaultPasscodeManager.hashPin("2468"), VaultPasscodeManager.hashPin("2468"))
         assertFalse(VaultPasscodeManager.hashPin("2468") == VaultPasscodeManager.hashPin("1357"))
+
+        // 5. Anti-DPI TLS ClientHello detection & slicing + US ECS DoH query builder
+        val fakeClientHello = ByteArray(256).apply {
+            this[0] = 0x16.toByte()
+            this[1] = 0x03.toByte()
+            this[2] = 0x01.toByte()
+            this[5] = 0x01.toByte()
+        }
+        assertTrue(AntiDpiSocketFactory.isTlsClientHello(fakeClientHello, 0, fakeClientHello.size))
+        val slices = AntiDpiSocketFactory.computeClientHelloSlices(256)
+        assertEquals(2, slices.first())
+        assertEquals(256, slices.sum())
+        assertTrue(
+            VaultNetworkClient.buildDohQueryUrl("https://dns.google/resolve", "www.pornhub.com", true)
+                .contains("edns_client_subnet=")
+        )
     }
 }

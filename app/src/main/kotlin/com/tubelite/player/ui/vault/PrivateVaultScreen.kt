@@ -73,6 +73,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -220,6 +221,11 @@ fun PrivateVaultScreen(
 
     var isUnlocked by remember { mutableStateOf(false) }
     var showChangePinDialog by remember { mutableStateOf(false) }
+    var showDnsSettingsDialog by remember { mutableStateOf(false) }
+
+    val selectedDnsProvider by VaultNetworkClient.selectedProvider.collectAsState()
+    val antiDpiEnabled by VaultNetworkClient.antiDpiEnabled.collectAsState()
+    val lastActiveDnsLabel by VaultNetworkClient.lastActiveDnsLabel.collectAsState()
 
     val bookmarkedVideos by PrivateVaultBookmarks.bookmarkedVideos.collectAsState()
     val bookmarkedChannels by PrivateVaultBookmarks.bookmarkedChannels.collectAsState()
@@ -243,6 +249,7 @@ fun PrivateVaultScreen(
     var useWebFallback by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        VaultNetworkClient.init(context)
         PrivateVaultBookmarks.init(context)
     }
 
@@ -511,22 +518,41 @@ fun PrivateVaultScreen(
                 }
             }
 
-            // Compact US DoH active status strip (confirms zero cache / zero history + automatic US DNS)
+            // Interactive US DoH + Anti-DPI strip (tap to switch DNS provider or test connection live!)
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showDnsSettingsDialog = true }
+                    .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Dns,
-                    contentDescription = null,
-                    tint = TubeEmerald,
-                    modifier = Modifier.size(13.dp)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Dns,
+                        contentDescription = null,
+                        tint = TubeEmerald,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "DNS: $lastActiveDnsLabel · Không lưu cache/lịch sử",
+                        color = TubeEmerald,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(
-                    text = "US DNS (1.1.1.1 DoH) · Không lưu cache & lịch sử",
-                    color = TubeEmerald,
+                    text = "Đổi DNS ▾",
+                    color = Color(0xFFFF9000),
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.SemiBold
                 )
             }
 
@@ -917,6 +943,22 @@ fun PrivateVaultScreen(
             onDismiss = { showChangePinDialog = false }
         )
     }
+
+    if (showDnsSettingsDialog) {
+        VaultDnsSettingsDialog(
+            selectedProvider = selectedDnsProvider,
+            antiDpiEnabled = antiDpiEnabled,
+            onSelectProvider = { prov ->
+                VaultNetworkClient.setDnsProvider(context, prov)
+                loadFeedPage(1, append = false)
+            },
+            onToggleAntiDpi = { enabled ->
+                VaultNetworkClient.setAntiDpiEnabled(context, enabled)
+                loadFeedPage(1, append = false)
+            },
+            onDismiss = { showDnsSettingsDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -1293,6 +1335,122 @@ private fun VaultPasscodeGateScreen(
             }
         }
     }
+}
+
+@Composable
+private fun VaultDnsSettingsDialog(
+    selectedProvider: VaultDnsProvider,
+    antiDpiEnabled: Boolean,
+    onSelectProvider: (VaultDnsProvider) -> Unit,
+    onToggleAntiDpi: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var isTesting by remember { mutableStateOf(false) }
+    var diagResult by remember { mutableStateOf<VaultNetworkDiagnostic?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("US DNS & Chống chặn DPI") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Chống chặn DPI (Phân mảnh TLS SNI)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Vượt chặn nhà mạng Viettel/VNPT/FPT mà không cần bật VPN ngoài",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = antiDpiEnabled,
+                        onCheckedChange = onToggleAntiDpi
+                    )
+                }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "Chọn máy chủ DNS-over-HTTPS (US):",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                VaultDnsProvider.entries.forEach { prov ->
+                    val selected = prov == selectedProvider
+                    Surface(
+                        onClick = { onSelectProvider(prov) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (selected) "${prov.displayName} ✓" else prov.displayName,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            isTesting = true
+                            diagResult = VaultNetworkClient.runConnectionDiagnostic()
+                            isTesting = false
+                        }
+                    },
+                    enabled = !isTesting,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Đang kiểm tra kết nối trực tiếp...")
+                    } else {
+                        Text("Kiểm tra kết nối ngay")
+                    }
+                }
+
+                diagResult?.let { diag ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (diag.success) TubeEmerald.copy(alpha = 0.14f) else TubeCrimson.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = diag.message,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (diag.success) TubeEmerald else TubeCrimson
+                            )
+                            Text(
+                                text = "DNS: ${diag.providerUsed} · IP: ${diag.resolvedIp} · ${diag.latencyMs}ms",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Đóng") }
+        }
+    )
 }
 
 @Composable
