@@ -1,5 +1,6 @@
 package com.tubelite.player.ui.tiktok
 
+import com.tubelite.player.account.AccountSessionManager
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -83,6 +84,20 @@ object TikTokExtractor {
             if (clean.isEmpty()) return@runCatching TikTokFeedPage(emptyList(), 0L)
             val enc = URLEncoder.encode(clean, "UTF-8")
             val url = "$API_BASE/api/feed/search?keywords=$enc&count=15&cursor=$cursor&hd=1"
+            val json = fetchJson(url)
+            parseFeedJson(json)
+        }
+    }
+
+    suspend fun loadUserPosts(
+        uniqueId: String,
+        cursor: Long = 0L
+    ): Result<TikTokFeedPage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = AccountSessionManager.normalizeTikTokUsername(uniqueId)
+            if (clean.isEmpty()) return@runCatching TikTokFeedPage(emptyList(), 0L)
+            val enc = URLEncoder.encode(clean, "UTF-8")
+            val url = "$API_BASE/api/user/posts?unique_id=$enc&count=15&cursor=$cursor&hd=1"
             val json = fetchJson(url)
             parseFeedJson(json)
         }

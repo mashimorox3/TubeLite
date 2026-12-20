@@ -1,5 +1,6 @@
 package com.tubelite.player.youtube
 
+import com.tubelite.player.account.AccountSessionManager
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -67,6 +68,11 @@ class NewPipeOkHttpDownloader : Downloader() {
             } else if (headerValues.size == 1) {
                 builder.header(headerName, headerValues[0])
             }
+        }
+
+        val ytCookie = AccountSessionManager.getYouTubeCookieHeader()
+        if (ytCookie.isNotBlank() && url.contains("youtube.com", ignoreCase = true)) {
+            builder.header("Cookie", ytCookie)
         }
 
         client.newCall(builder.build()).execute().use { response ->

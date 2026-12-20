@@ -80,7 +80,6 @@ import com.tubelite.player.ui.components.FeedVideoCard
 import com.tubelite.player.ui.components.ShortVerticalCard
 import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
-import com.tubelite.player.ui.vault.PrivateVaultFilter
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -91,7 +90,6 @@ fun HomeFeedScreen(
     onBarsVisibleChange: (Boolean) -> Unit,
     onOpenVideo: (YtVideoItem) -> Unit,
     onOpenSettingsTab: () -> Unit,
-    onOpenPrivateVault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -141,7 +139,7 @@ fun HomeFeedScreen(
 
     LaunchedEffect(searchQuery) {
         val q = searchQuery.trim()
-        if (q.length < 2 || q == activeSearchTerm || q.startsWith("#") || q.startsWith("ph:", ignoreCase = true)) {
+        if (q.length < 2 || q == activeSearchTerm) {
             suggestions = emptyList()
             return@LaunchedEffect
         }
@@ -229,13 +227,7 @@ fun HomeFeedScreen(
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
                                     onSearch = {
-                                        if (PrivateVaultFilter.isSecretTrigger(searchQuery)) {
-                                            searchQuery = ""
-                                            activeSearchTerm = null
-                                            suggestions = emptyList()
-                                            focusManager.clearFocus()
-                                            onOpenPrivateVault()
-                                        } else if (searchQuery.isNotBlank()) {
+                                        if (searchQuery.isNotBlank()) {
                                             activeSearchTerm = searchQuery.trim()
                                             suggestions = emptyList()
                                             focusManager.clearFocus()

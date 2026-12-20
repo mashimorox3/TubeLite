@@ -1,5 +1,6 @@
 package com.tubelite.player.youtube
 
+import com.tubelite.player.account.AccountSessionManager
 import com.tubelite.player.data.CachedWifiVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.WatchHistoryEntry
@@ -15,12 +16,6 @@ import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.shouldKeepScreenAwake
 import com.tubelite.player.ui.tiktok.TikTokExtractor
-import com.tubelite.player.ui.vault.AntiDpiSocketFactory
-import com.tubelite.player.ui.vault.PrivateHubExtractor
-import com.tubelite.player.ui.vault.PrivateVaultFilter
-import com.tubelite.player.ui.vault.VaultNetworkClient
-import com.tubelite.player.ui.vault.VaultPasscodeManager
-import com.tubelite.player.ui.vault.VaultStoryboardSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -241,54 +236,7 @@ class TubeFormattingTest {
     }
 
     @Test
-    fun filtersPrivateVaultAdsAndMatchesSecretTriggers() {
-        assertTrue(PrivateVaultFilter.isSecretTrigger("#ph"))
-        assertTrue(PrivateVaultFilter.isSecretTrigger("  #PH "))
-        assertFalse(PrivateVaultFilter.isSecretTrigger("nhạc trẻ"))
-
-        assertTrue(PrivateVaultFilter.isAllowedNavigationHost("www.pornhub.com"))
-        assertTrue(PrivateVaultFilter.isAllowedNavigationHost("rt.pornhub.com"))
-        assertFalse(PrivateVaultFilter.isAllowedNavigationHost("ads.trafficjunky.net"))
-
-        assertTrue(PrivateVaultFilter.isBlockedAdUrl("https://ads.trafficjunky.net/banner.js"))
-        assertTrue(PrivateVaultFilter.isBlockedAdUrl("https://syndication.exoclick.com/pop"))
-        assertFalse(PrivateVaultFilter.isBlockedAdUrl("https://www.pornhub.com/view_video.php?viewkey=123"))
-    }
-
-    @Test
-    fun parsesPrivateHubListingFlashvarsAndStoryboardCoordinates() {
-        val sampleHtml = """
-            <li data-video-vkey="ph65abc12345">
-              <img data-thumb_url="https://ei.phncdn.com/videos/demo/thumb.jpg" />
-              <var class="duration">12:34</var>
-              <span class="title"><a href="/view_video.php?viewkey=ph65abc12345" title="Sample Native Video">Sample Native Video</a></span>
-              <span class="views"><var>1.2M</var></span>
-            </li>
-        """.trimIndent()
-        val parsed = PrivateHubExtractor.parseListingHtml(sampleHtml)
-        assertEquals(1, parsed.size)
-        assertEquals("ph65abc12345", parsed[0].viewkey)
-        assertEquals("Sample Native Video", parsed[0].title)
-        assertEquals("12:34", parsed[0].durationText)
-
-        val scriptHtml = """<script>var flashvars_998877 = {"video_title":"Demo","video_duration":600,"nested":{"a":1}}; var next = 2;</script>"""
-        val extracted = PrivateHubExtractor.extractFlashvarsJson(scriptHtml)
-        assertTrue(extracted != null && extracted.contains("\"video_duration\":600"))
-
-        val spec = VaultStoryboardSpec(
-            urlPattern = "https://ei.phncdn.com/v/S{0}.jpg",
-            samplingFrequencySec = 10,
-            thumbWidth = 160,
-            thumbHeight = 90
-        )
-        // At 265s with 10s sampling -> frame 26 -> sheet 1 (25 tiles/sheet), tile 1
-        val (sheetUrl, tileIdx) = PrivateHubExtractor.resolveStoryboardCoordinates(spec, 265L, 25)
-        assertEquals("https://ei.phncdn.com/v/S1.jpg", sheetUrl)
-        assertEquals(1, tileIdx)
-    }
-
-    @Test
-    fun parsesTikTokFeedUsDohJsonPornstarsAndValidatesPasscodeHash() {
+    fun parsesTikTokFeedAndValidatesOptionalAccountSessions() {
         // 1. TikTok feed JSON parsing
         val ttJson = """
             {
@@ -318,49 +266,12 @@ class TubeFormattingTest {
         assertEquals("https://cdn.example/hd.mp4", page.items[0].bestPlayUrl)
         assertEquals("12.4K", TikTokExtractor.formatCompactCount(page.items[0].likeCount))
 
-        // 2. US DoH JSON Answer parsing (1.1.1.1 / 8.8.8.8)
-        val dohJson = """{"Status":0,"Answer":[{"name":"www.pornhub.com","type":1,"TTL":300,"data":"66.254.114.41"}]}"""
-        val ips = VaultNetworkClient.parseDohAnswerIps(dohJson)
-        assertEquals(listOf("66.254.114.41"), ips)
-
-        // 3. Pornstars HTML parsing
-        val starsHtml = """
-            <li class="pornstar">
-              <span class="rank_number">1</span>
-              <a href="/pornstar/sample-star" title="Sample Star">
-                <img data-thumb_url="https://ei.phncdn.com/stars/sample.jpg" alt="Sample Star" />
-              </a>
-              <span class="pornStarName">Sample Star</span>
-              <span class="videosNumber">142 Videos</span>
-            </li>
-        """.trimIndent()
-        val stars = PrivateHubExtractor.parsePornstarsHtml(starsHtml)
-        assertEquals(1, stars.size)
-        assertEquals("/pornstar/sample-star", stars[0].profilePath)
-        assertEquals("Sample Star", stars[0].name)
-        assertEquals("#1", stars[0].rankText)
-
-        // 4. Passcode validation & SHA-256 hashing
-        assertTrue(VaultPasscodeManager.isValidPin("1234"))
-        assertFalse(VaultPasscodeManager.isValidPin("12"))
-        assertFalse(VaultPasscodeManager.isValidPin("abcd"))
-        assertEquals(VaultPasscodeManager.hashPin("2468"), VaultPasscodeManager.hashPin("2468"))
-        assertFalse(VaultPasscodeManager.hashPin("2468") == VaultPasscodeManager.hashPin("1357"))
-
-        // 5. Anti-DPI TLS ClientHello detection & slicing + US ECS DoH query builder
-        val fakeClientHello = ByteArray(256).apply {
-            this[0] = 0x16.toByte()
-            this[1] = 0x03.toByte()
-            this[2] = 0x01.toByte()
-            this[5] = 0x01.toByte()
-        }
-        assertTrue(AntiDpiSocketFactory.isTlsClientHello(fakeClientHello, 0, fakeClientHello.size))
-        val slices = AntiDpiSocketFactory.computeClientHelloSlices(256)
-        assertEquals(2, slices.first())
-        assertEquals(256, slices.sum())
-        assertTrue(
-            VaultNetworkClient.buildDohQueryUrl("https://dns.google/resolve", "www.pornhub.com", true)
-                .contains("edns_client_subnet=")
-        )
+        // 2. Optional YouTube & TikTok session cookie detection + username normalization
+        assertTrue(AccountSessionManager.hasYouTubeAuthCookies("PREF=tz=Asia.Ho_Chi_Minh; SAPISID=abc123; SID=xyz"))
+        assertFalse(AccountSessionManager.hasYouTubeAuthCookies("VISITOR_INFO1_LIVE=anon"))
+        assertTrue(AccountSessionManager.hasTikTokAuthCookies("tt_webid=1; sessionid=sec999"))
+        assertFalse(AccountSessionManager.hasTikTokAuthCookies("tt_csrf_token=anon"))
+        assertEquals("creator_vn", AccountSessionManager.normalizeTikTokUsername("https://www.tiktok.com/@creator_vn?lang=vi"))
+        assertEquals("creator_vn", AccountSessionManager.normalizeTikTokUsername("@creator_vn"))
     }
 }

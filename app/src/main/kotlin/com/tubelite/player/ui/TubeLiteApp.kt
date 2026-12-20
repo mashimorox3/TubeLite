@@ -62,6 +62,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.tubelite.player.account.AccountSessionManager
 import com.tubelite.player.data.OfflineVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
@@ -76,8 +77,6 @@ import com.tubelite.player.ui.history.WatchHistoryScreen
 import com.tubelite.player.ui.home.HomeFeedScreen
 import com.tubelite.player.ui.offline.OfflineDownloadsScreen
 import com.tubelite.player.ui.tiktok.TikTokFeedScreen
-import com.tubelite.player.ui.vault.PrivateVaultBookmarks
-import com.tubelite.player.ui.vault.PrivateVaultScreen
 import com.tubelite.player.ui.watch.WatchVideoScreen
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.launch
@@ -107,7 +106,6 @@ fun TubeLiteApp() {
     // Shared Watch screen state (persists seamlessly when minimized to MiniPlayer!)
     var isWatchScreenOpen by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
-    var isPrivateVaultOpen by remember { mutableStateOf(false) }
     var currentVideoUrl by remember { mutableStateOf<String?>(null) }
     var onlineDetails by remember { mutableStateOf<YtPlaybackDetails?>(null) }
     var offlineItem by remember { mutableStateOf<OfflineVideoItem?>(null) }
@@ -127,8 +125,8 @@ fun TubeLiteApp() {
     ) { /* optional */ }
 
     LaunchedEffect(Unit) {
+        AccountSessionManager.init(context)
         SmartWifiCacheManager.init(context)
-        PrivateVaultBookmarks.init(context)
         TubePlaybackService.ensureSessionConnected(context)
         OtaUpdateManager.autoCheckIfDue(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -142,30 +140,17 @@ fun TubeLiteApp() {
         }
     }
 
-    // Save watch progress & cut video decoding when backgrounded; auto-hide & wipe private mode on lock!
+    // Save watch progress & cut video decoding when backgrounded; re-enable video smoothly on foreground!
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> {
-                    if (isPrivateVaultOpen) {
-                        isPrivateVaultOpen = false
-                    }
-                    TubePlaybackService.onAppBackgrounded()
-                }
+                Lifecycle.Event.ON_STOP -> TubePlaybackService.onAppBackgrounded()
                 Lifecycle.Event.ON_START -> TubePlaybackService.onAppForegrounded()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    fun openPrivateVault() {
-        TubePlaybackService.pauseIfShortMode()
-        TubePlaybackService.activePlayer.value?.pause()
-        isWatchScreenOpen = false
-        isFullscreen = false
-        isPrivateVaultOpen = true
     }
 
     fun openOfflineVideo(item: OfflineVideoItem) {
@@ -218,15 +203,15 @@ fun TubeLiteApp() {
         }
     }
 
-    val showBottomBar = !isPrivateVaultOpen && !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
+    val showBottomBar = !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
             Column {
-                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on Shorts/Private mode)
+                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on TikTok tab)
                 val activeMeta = nowPlaying
-                if (!isPrivateVaultOpen && !isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
+                if (!isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
                     key(activeMeta.videoUrl) {
                         MiniPlayerBar(
                             meta = activeMeta,
@@ -336,12 +321,7 @@ fun TubeLiteApp() {
                 .padding(innerPadding)
         }
 
-        if (isPrivateVaultOpen) {
-            PrivateVaultScreen(
-                onExitAndWipe = { isPrivateVaultOpen = false },
-                modifier = contentModifier
-            )
-        } else if (isWatchScreenOpen) {
+        if (isWatchScreenOpen) {
             WatchVideoScreen(
                 onlineDetails = onlineDetails,
                 offlineItem = offlineItem,
@@ -394,7 +374,6 @@ fun TubeLiteApp() {
                     onBarsVisibleChange = { homeBarsVisible = it },
                     onOpenVideo = { openOnlineVideo(it) },
                     onOpenSettingsTab = { selectedTab = 4 },
-                    onOpenPrivateVault = { openPrivateVault() },
                     modifier = contentModifier
                 )
                 1 -> TikTokFeedScreen(
@@ -410,7 +389,6 @@ fun TubeLiteApp() {
                 )
                 4 -> WatchHistoryScreen(
                     onOpenVideo = { openOnlineVideo(it) },
-                    onOpenPrivateVault = { openPrivateVault() },
                     modifier = contentModifier
                 )
             }

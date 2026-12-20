@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.tubelite.player.account.AccountSessionManager
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
 import com.tubelite.player.data.YtQualityOption
@@ -106,9 +107,11 @@ fun TikTokFeedScreen(
     val isBuffering by TubePlaybackService.isBuffering.collectAsState()
     val activePlayer by TubePlaybackService.activePlayer.collectAsState()
     val audioBoostMb by TubeStorageRepository.audioBoostMb.collectAsState()
+    val linkedTikTokUser by AccountSessionManager.tikTokUsername.collectAsState()
     val downloadMsg by OfflineDownloadManager.lastMessage.collectAsState()
 
     var selectedCategory by remember { mutableStateOf(TikTokExtractor.categories.first()) }
+    var viewingMyProfile by remember { mutableStateOf(false) }
     var activeSearchTerm by remember { mutableStateOf<String?>(null) }
     var showSearchDialog by remember { mutableStateOf(false) }
     var draftSearch by remember { mutableStateOf("") }
@@ -155,10 +158,11 @@ fun TikTokFeedScreen(
             }
             val term = activeSearchTerm
             val cursorToUse = if (append) nextCursor else 0L
-            val res = if (!term.isNullOrBlank()) {
-                TikTokExtractor.searchVideos(term, cursorToUse)
-            } else {
-                TikTokExtractor.loadCategoryFeed(selectedCategory, cursorToUse)
+            val res = when {
+                !term.isNullOrBlank() -> TikTokExtractor.searchVideos(term, cursorToUse)
+                viewingMyProfile && linkedTikTokUser.isNotBlank() ->
+                    TikTokExtractor.loadUserPosts(linkedTikTokUser, cursorToUse)
+                else -> TikTokExtractor.loadCategoryFeed(selectedCategory, cursorToUse)
             }
             res.onSuccess { page ->
                 nextCursor = page.nextCursor
@@ -178,7 +182,7 @@ fun TikTokFeedScreen(
         }
     }
 
-    LaunchedEffect(selectedCategory, activeSearchTerm) {
+    LaunchedEffect(selectedCategory, activeSearchTerm, viewingMyProfile, linkedTikTokUser) {
         loadFeed(append = false)
     }
 
@@ -539,11 +543,33 @@ fun TikTokFeedScreen(
                 modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                if (linkedTikTokUser.isNotBlank()) {
+                    item(key = "my_tiktok_profile") {
+                        val selected = activeSearchTerm == null && viewingMyProfile
+                        Surface(
+                            onClick = {
+                                activeSearchTerm = null
+                                viewingMyProfile = true
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) Color(0xFFFE2C55) else Color.Black.copy(alpha = 0.45f)
+                        ) {
+                            Text(
+                                text = "@$linkedTikTokUser",
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
                 items(TikTokExtractor.categories, key = { it.id }) { cat ->
-                    val selected = activeSearchTerm == null && selectedCategory.id == cat.id
+                    val selected = activeSearchTerm == null && !viewingMyProfile && selectedCategory.id == cat.id
                     Surface(
                         onClick = {
                             activeSearchTerm = null
+                            viewingMyProfile = false
                             selectedCategory = cat
                         },
                         shape = RoundedCornerShape(14.dp),
