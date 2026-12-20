@@ -82,3 +82,48 @@ fun TubePlayerSurface(
         }
     }
 }
+
+/**
+ * Clean controller-free vertical player surface used inside the swipeable Shorts feed.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun ShortsPlayerSurface(
+    modifier: Modifier = Modifier
+) {
+    val player by TubePlaybackService.activePlayer.collectAsState()
+    val isBuffering by TubePlaybackService.isBuffering.collectAsState()
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black),
+        contentAlignment = Alignment.Center
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    keepScreenOn = true
+                    this.player = player
+                }
+            },
+            update = { view ->
+                if (view.player !== player) {
+                    view.player = player
+                }
+            }
+        )
+
+        if (isBuffering) {
+            CircularProgressIndicator(color = Color.White)
+        }
+    }
+}

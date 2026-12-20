@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -68,6 +69,9 @@ class TubePlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private var bandwidthMeter: DefaultBandwidthMeter? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var lastAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private var isShortMode: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // Active online playback & automatic recovery / adaptive quality state
@@ -104,9 +108,10 @@ class TubePlaybackService : MediaSessionService() {
         }
         bandwidthMeter = meter
 
+        // AUDIO_CONTENT_TYPE_MUSIC prevents OEM cinema/movie DRC attenuation on Xiaomi/Samsung/OPPO
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
         // Smart Network-Aware LoadControl:
@@ -128,8 +133,13 @@ class TubePlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
+        player.volume = 1.0f
+        applyAudioBoostInternal(player.audioSessionId, TubeStorageRepository.audioBoostMb.value)
 
         player.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                applyAudioBoostInternal(audioSessionId, TubeStorageRepository.audioBoostMb.value)
+            }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
                 mainHandler.removeCallbacks(progressSaver)
@@ -152,8 +162,8 @@ class TubePlaybackService : MediaSessionService() {
                             player.seekTo(target)
                         }
                         // On Wi-Fi, automatically cache this watched video at full speed for 7-day offline replay
-                        // (NEVER runs on Cellular/4G/5G mobile data!)
-                        if (firstReady) {
+                        // (NEVER runs on Cellular/4G/5G mobile data or short looping feed!)
+                        if (firstReady && !isShortMode) {
                             val details = currentOnlineDetails
                             val quality = details?.qualities?.getOrNull(currentQualityIndex)
                             if (details != null && quality != null) {
@@ -238,10 +248,29 @@ class TubePlaybackService : MediaSessionService() {
             player.release()
             release()
         }
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
+        lastAudioSessionId = C.AUDIO_SESSION_ID_UNSET
         mediaSession = null
         exoPlayer = null
         bandwidthMeter = null
         super.onDestroy()
+    }
+
+    internal fun applyAudioBoostInternal(audioSessionId: Int, gainMb: Int) {
+        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId == 0) return
+        val clamped = gainMb.coerceIn(0, 1200)
+        runCatching {
+            if (loudnessEnhancer == null || lastAudioSessionId != audioSessionId) {
+                runCatching { loudnessEnhancer?.release() }
+                loudnessEnhancer = LoudnessEnhancer(audioSessionId)
+                lastAudioSessionId = audioSessionId
+            }
+            loudnessEnhancer?.apply {
+                setTargetGain(clamped)
+                enabled = clamped > 0
+            }
+        }
     }
 
     internal fun setVideoTrackEnabled(enabled: Boolean) {
@@ -271,7 +300,8 @@ class TubePlaybackService : MediaSessionService() {
         details: YtPlaybackDetails,
         manualQualityIndex: Int?,
         speed: Float,
-        forcePositionMs: Long?
+        forcePositionMs: Long?,
+        shortLoopMode: Boolean = false
     ) {
         val player = exoPlayer ?: return
         if (details.qualities.isEmpty()) {
@@ -279,17 +309,23 @@ class TubePlaybackService : MediaSessionService() {
             return
         }
 
-        saveCurrentWatchProgress()
+        if (!isShortMode) {
+            saveCurrentWatchProgress()
+        }
+        isShortMode = shortLoopMode
+        player.repeatMode = if (shortLoopMode) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        player.volume = 1.0f
         _playerError.value = null
 
         val isSameVideo = _nowPlaying.value?.videoUrl == details.url &&
             player.mediaItemCount > 0 &&
             hasReachedReadyForCurrentMedia
 
-        val rawStartPosMs = forcePositionMs ?: if (isSameVideo) {
-            player.currentPosition.coerceAtLeast(0L)
-        } else {
-            TubeStorageRepository.getResumePositionMs(details.url)
+        val rawStartPosMs = when {
+            shortLoopMode -> 0L
+            forcePositionMs != null -> forcePositionMs
+            isSameVideo -> player.currentPosition.coerceAtLeast(0L)
+            else -> TubeStorageRepository.getResumePositionMs(details.url)
         }
         val safeStartPosMs = clampResumePositionMs(rawStartPosMs, details.durationSeconds)
 
@@ -472,7 +508,12 @@ class TubePlaybackService : MediaSessionService() {
 
     internal fun playOfflineInternal(item: OfflineVideoItem, speed: Float) {
         val player = exoPlayer ?: return
-        saveCurrentWatchProgress()
+        if (!isShortMode) {
+            saveCurrentWatchProgress()
+        }
+        isShortMode = false
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        player.volume = 1.0f
         _playerError.value = null
         currentOnlineDetails = null
         currentSpeed = speed
@@ -535,6 +576,7 @@ class TubePlaybackService : MediaSessionService() {
     }
 
     internal fun saveCurrentWatchProgress() {
+        if (isShortMode) return
         val meta = _nowPlaying.value ?: return
         val player = exoPlayer ?: return
         // Do NOT overwrite an existing bookmark if the stream never finished preparing (e.g., transient error)
@@ -636,17 +678,36 @@ class TubePlaybackService : MediaSessionService() {
             details: YtPlaybackDetails,
             manualQualityIndex: Int? = null,
             speed: Float = 1.0f,
-            forcePositionMs: Long? = null
+            forcePositionMs: Long? = null,
+            shortLoopMode: Boolean = false
         ) {
             ensureSessionConnected(context)
             val svc = serviceInstance
             if (svc != null) {
-                svc.playOnlineInternal(details, manualQualityIndex, speed, forcePositionMs)
+                svc.playOnlineInternal(details, manualQualityIndex, speed, forcePositionMs, shortLoopMode)
             } else {
-                pendingLoadAction = { it.playOnlineInternal(details, manualQualityIndex, speed, forcePositionMs) }
+                pendingLoadAction = {
+                    it.playOnlineInternal(details, manualQualityIndex, speed, forcePositionMs, shortLoopMode)
+                }
                 runCatching {
                     context.startService(Intent(context, TubePlaybackService::class.java))
                 }
+            }
+        }
+
+        fun setAudioBoostMb(gainMb: Int) {
+            TubeStorageRepository.setAudioBoostMb(gainMb)
+            val svc = serviceInstance ?: return
+            val sessionId = svc.exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+            svc.applyAudioBoostInternal(sessionId, TubeStorageRepository.audioBoostMb.value)
+        }
+
+        fun pauseIfShortMode() {
+            val svc = serviceInstance ?: return
+            if (svc.isShortMode) {
+                svc.exoPlayer?.pause()
+                svc.exoPlayer?.repeatMode = Player.REPEAT_MODE_OFF
+                svc.isShortMode = false
             }
         }
 

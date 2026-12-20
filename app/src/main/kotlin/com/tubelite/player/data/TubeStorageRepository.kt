@@ -24,10 +24,24 @@ object TubeStorageRepository {
     private const val PREFS_NAME = "tubelite_prefs"
     private const val KEY_BG_PLAYBACK = "background_playback_enabled"
     private const val KEY_AUTO_QUALITY = "auto_quality_enabled"
+    private const val KEY_AUDIO_BOOST_MB = "audio_boost_mb"
     private const val HISTORY_FILE = "watch_history.json"
     private const val FAVORITES_FILE = "favorite_channels.json"
     private const val OFFLINE_FILE = "offline_videos.json"
+    private const val CATEGORIES_FILE = "custom_categories.json"
     private const val MAX_HISTORY_ITEMS = 300
+    const val DEFAULT_AUDIO_BOOST_MB = 450 // +4.5 dB matches official YouTube loudness cleanly
+
+    val defaultCategories: List<YtCategory> = listOf(
+        YtCategory("trending", "Thịnh hành", "nhạc trẻ mới nhất việt nam"),
+        YtCategory("new_movies", "Phim mới", "phim mới hay nhất thuyết minh full"),
+        YtCategory("xuyen_khong", "Xuyên không", "review phim xuyên không cổ trang hay nhất"),
+        YtCategory("music", "Âm nhạc", "nhạc việt hot nhất hiện nay"),
+        YtCategory("gaming", "Gaming", "liên quân mobile gaming việt nam"),
+        YtCategory("news", "Tin tức", "tin tức thời sự việt nam hôm nay"),
+        YtCategory("tech", "Công nghệ", "đánh giá công nghệ điện thoại mới"),
+        YtCategory("podcast", "Podcast", "podcast tiếng việt hay")
+    )
 
     private var appContext: Context? = null
     private lateinit var prefs: SharedPreferences
@@ -41,6 +55,12 @@ object TubeStorageRepository {
 
     private val _autoQualityEnabled = MutableStateFlow(true)
     val autoQualityEnabled: StateFlow<Boolean> = _autoQualityEnabled.asStateFlow()
+
+    private val _audioBoostMb = MutableStateFlow(DEFAULT_AUDIO_BOOST_MB)
+    val audioBoostMb: StateFlow<Int> = _audioBoostMb.asStateFlow()
+
+    private val _customCategories = MutableStateFlow<List<YtCategory>>(defaultCategories)
+    val customCategories: StateFlow<List<YtCategory>> = _customCategories.asStateFlow()
 
     private val _watchHistory = MutableStateFlow<List<WatchHistoryEntry>>(emptyList())
     val watchHistory: StateFlow<List<WatchHistoryEntry>> = _watchHistory.asStateFlow()
@@ -59,10 +79,12 @@ object TubeStorageRepository {
         prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _backgroundPlaybackEnabled.value = prefs.getBoolean(KEY_BG_PLAYBACK, true)
         _autoQualityEnabled.value = prefs.getBoolean(KEY_AUTO_QUALITY, true)
+        _audioBoostMb.value = prefs.getInt(KEY_AUDIO_BOOST_MB, DEFAULT_AUDIO_BOOST_MB).coerceIn(0, 1200)
 
         loadHistoryFromDisk()
         loadFavoritesFromDisk()
         loadOfflineFromDisk()
+        loadCategoriesFromDisk()
     }
 
     fun setBackgroundPlaybackEnabled(enabled: Boolean) {
@@ -77,6 +99,56 @@ object TubeStorageRepository {
         if (::prefs.isInitialized) {
             prefs.edit().putBoolean(KEY_AUTO_QUALITY, enabled).apply()
         }
+    }
+
+    fun setAudioBoostMb(gainMb: Int) {
+        val clamped = gainMb.coerceIn(0, 1200)
+        _audioBoostMb.value = clamped
+        if (::prefs.isInitialized) {
+            prefs.edit().putInt(KEY_AUDIO_BOOST_MB, clamped).apply()
+        }
+    }
+
+    // --- Customizable Home Categories ---
+
+    fun addCustomCategory(label: String, query: String = label): YtCategory? {
+        val cleanLabel = label.trim()
+        val cleanQuery = query.trim().ifBlank { cleanLabel }
+        if (cleanLabel.isEmpty()) return null
+
+        val slug = cleanLabel.lowercase()
+            .replace(Regex("[^a-z0-9\\p{L}]+"), "_")
+            .trim('_')
+            .ifBlank { "topic" }
+        val newCat = YtCategory(
+            id = "custom_${slug}_${System.currentTimeMillis() % 100000}",
+            label = cleanLabel,
+            fallbackQuery = cleanQuery
+        )
+
+        val updated = _customCategories.updateAndGet { list ->
+            if (list.any { it.label.equals(cleanLabel, ignoreCase = true) }) {
+                list
+            } else {
+                list + newCat
+            }
+        }
+        saveCategoriesToDiskAsync(updated)
+        return newCat
+    }
+
+    fun removeCustomCategory(categoryId: String) {
+        val updated = _customCategories.updateAndGet { list ->
+            val filtered = list.filterNot { it.id == categoryId }
+            // Keep at least 1 category so the Home feed always has an active tab
+            filtered.ifEmpty { listOf(defaultCategories.first()) }
+        }
+        saveCategoriesToDiskAsync(updated)
+    }
+
+    fun resetCategoriesToDefault() {
+        _customCategories.value = defaultCategories
+        saveCategoriesToDiskAsync(defaultCategories)
     }
 
     fun getOfflineDirectory(context: Context): File {
@@ -371,6 +443,50 @@ object TubeStorageRepository {
                     )
                 }
                 File(ctx.filesDir, OFFLINE_FILE).writeText(arr.toString())
+            }
+        }
+    }
+
+    private fun loadCategoriesFromDisk() {
+        val ctx = appContext ?: return
+        val file = File(ctx.filesDir, CATEGORIES_FILE)
+        if (!file.exists()) {
+            _customCategories.value = defaultCategories
+            return
+        }
+        runCatching {
+            val arr = JSONArray(file.readText())
+            val list = ArrayList<YtCategory>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val id = o.optString("id", "").trim()
+                val label = o.optString("label", "").trim()
+                val query = o.optString("fallbackQuery", label).trim()
+                if (id.isNotEmpty() && label.isNotEmpty()) {
+                    list.add(YtCategory(id = id, label = label, fallbackQuery = query))
+                }
+            }
+            if (list.isNotEmpty()) {
+                _customCategories.value = list
+            }
+        }
+    }
+
+    private fun saveCategoriesToDiskAsync(list: List<YtCategory>) {
+        val ctx = appContext ?: return
+        diskExecutor.execute {
+            runCatching {
+                val arr = JSONArray()
+                for (c in list) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", c.id)
+                            put("label", c.label)
+                            put("fallbackQuery", c.fallbackQuery)
+                        }
+                    )
+                }
+                File(ctx.filesDir, CATEGORIES_FILE).writeText(arr.toString())
             }
         }
     }

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +75,7 @@ import com.tubelite.player.ui.components.MiniPlayerBar
 import com.tubelite.player.ui.history.WatchHistoryScreen
 import com.tubelite.player.ui.home.HomeFeedScreen
 import com.tubelite.player.ui.offline.OfflineDownloadsScreen
+import com.tubelite.player.ui.shorts.ShortsFeedScreen
 import com.tubelite.player.ui.watch.WatchVideoScreen
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.launch
@@ -91,6 +93,7 @@ fun TubeLiteApp() {
 
     val tabs = listOf(
         TubeNavTab("Khám phá", Icons.Filled.Explore),
+        TubeNavTab("Shorts", Icons.Filled.SmartDisplay),
         TubeNavTab("Kênh", Icons.Filled.Favorite),
         TubeNavTab("Offline", Icons.Filled.DownloadDone),
         TubeNavTab("Lịch sử", Icons.Filled.History)
@@ -204,9 +207,9 @@ fun TubeLiteApp() {
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
             Column {
-                // Show persistent swipe-to-dismiss Mini-Player when playing in background
+                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on Shorts tab)
                 val activeMeta = nowPlaying
-                if (!isWatchScreenOpen && !isFullscreen && activeMeta != null) {
+                if (!isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
                     key(activeMeta.videoUrl) {
                         MiniPlayerBar(
                             meta = activeMeta,
@@ -255,6 +258,9 @@ fun TubeLiteApp() {
                                             .weight(1f)
                                             .clip(RoundedCornerShape(10.dp))
                                             .clickable {
+                                                if (selectedTab == 1 && index != 1) {
+                                                    TubePlaybackService.pauseIfShortMode()
+                                                }
                                                 selectedTab = index
                                                 if (index != 0) homeBarsVisible = true
                                             }
@@ -365,18 +371,25 @@ fun TubeLiteApp() {
                     barsVisible = homeBarsVisible,
                     onBarsVisibleChange = { homeBarsVisible = it },
                     onOpenVideo = { openOnlineVideo(it) },
-                    onOpenSettingsTab = { selectedTab = 3 },
+                    onOpenSettingsTab = { selectedTab = 4 },
                     modifier = contentModifier
                 )
-                1 -> FavoriteChannelsScreen(
+                1 -> ShortsFeedScreen(
+                    onOpenFullWatch = {
+                        TubePlaybackService.pauseIfShortMode()
+                        openOnlineVideo(it)
+                    },
+                    modifier = contentModifier
+                )
+                2 -> FavoriteChannelsScreen(
                     onOpenVideo = { openOnlineVideo(it) },
                     modifier = contentModifier
                 )
-                2 -> OfflineDownloadsScreen(
+                3 -> OfflineDownloadsScreen(
                     onPlayOffline = { openOfflineVideo(it) },
                     modifier = contentModifier
                 )
-                3 -> WatchHistoryScreen(
+                4 -> WatchHistoryScreen(
                     onOpenVideo = { openOnlineVideo(it) },
                     modifier = contentModifier
                 )

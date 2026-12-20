@@ -1,6 +1,7 @@
 package com.tubelite.player.youtube
 
 import com.tubelite.player.data.FavoriteChannel
+import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtCategory
 import com.tubelite.player.data.YtChannelSearchResult
 import com.tubelite.player.data.YtPlaybackDetails
@@ -22,6 +23,7 @@ import org.schabi.newpipe.extractor.linkhandler.ListLinkHandler
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
@@ -30,16 +32,14 @@ import java.util.Locale
 
 object YouTubeExtractorService {
 
-    val categories = listOf(
-        YtCategory("trending", "Thịnh hành", "nhạc trẻ mới nhất việt nam"),
-        YtCategory("shorts", "Shorts", "#shorts việt nam giải trí"),
-        YtCategory("new_movies", "Phim mới", "phim mới hay nhất thuyết minh full"),
-        YtCategory("xuyen_khong", "Xuyên không", "review phim xuyên không cổ trang hay nhất"),
-        YtCategory("music", "Âm nhạc", "nhạc việt hot nhất hiện nay"),
-        YtCategory("gaming", "Gaming", "liên quân mobile gaming việt nam"),
-        YtCategory("news", "Tin tức", "tin tức thời sự việt nam hôm nay"),
-        YtCategory("tech", "Công nghệ", "đánh giá công nghệ điện thoại mới"),
-        YtCategory("podcast", "Podcast", "podcast tiếng việt hay")
+    val categories: List<YtCategory>
+        get() = TubeStorageRepository.defaultCategories
+
+    private val shortsQueryBatches = listOf(
+        listOf("#shorts việt nam", "shorts giải trí hài hước việt nam"),
+        listOf("#shorts trending", "youtube shorts animation funny"),
+        listOf("#shorts phim hay", "shorts review phim ngắn"),
+        listOf("#shorts ẩm thực du lịch", "shorts công nghệ mẹo vặt")
     )
 
     val downloader = NewPipeOkHttpDownloader()
@@ -92,6 +92,30 @@ object YouTubeExtractorService {
                     }
                 }
                 performVideoSearch(category.fallbackQuery)
+            }
+        }
+
+    suspend fun loadShortsFeed(batchIndex: Int = 0): Result<List<YtVideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                ensureInitialized()
+                val queries = shortsQueryBatches[batchIndex.mod(shortsQueryBatches.size)]
+                val combined = ArrayList<YtVideoItem>()
+                for (q in queries) {
+                    val found = runCatching { performVideoSearch(q) }.getOrDefault(emptyList())
+                    combined.addAll(found)
+                }
+                val deduped = combined.distinctBy { it.url }
+                val shortItems = deduped.filter { isShortLike(it) }
+                val finalList = if (shortItems.size >= 5) {
+                    shortItems
+                } else {
+                    deduped
+                }
+                finalList.sortedWith(
+                    compareByDescending<YtVideoItem> { it.url.contains("/shorts/", ignoreCase = true) }
+                        .thenBy { if (it.durationSeconds in 1L..90L) 0 else 1 }
+                )
             }
         }
 
@@ -268,11 +292,13 @@ object YouTubeExtractorService {
             return result
         }
 
-        // Prefer M4A/AAC audio so MediaMuxer can mux cleanly with MP4 video for offline downloads
+        // Prefer ORIGINAL main audio track (never descriptive/low-volume DRC), M4A/AAC, highest bitrate
         val bestM4aAudio: AudioStream? = info.audioStreams
             .filter { it.isUrl && it.content.isNotBlank() && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
             .sortedWith(
                 compareByDescending<AudioStream> {
+                    it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL
+                }.thenByDescending {
                     it.format?.mimeType?.contains("mp4", ignoreCase = true) == true ||
                         it.format?.suffix?.equals("m4a", ignoreCase = true) == true
                 }.thenByDescending { it.averageBitrate }

@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -121,11 +122,13 @@ fun WatchVideoScreen(
     val isPortraitVideo by TubePlaybackService.isPortraitVideo.collectAsState()
     val favorites by TubeStorageRepository.favoriteChannels.collectAsState()
     val bgPlayback by TubeStorageRepository.backgroundPlaybackEnabled.collectAsState()
+    val audioBoostMb by TubeStorageRepository.audioBoostMb.collectAsState()
     val activeDownload by OfflineDownloadManager.activeDownload.collectAsState()
     val downloadMsg by OfflineDownloadManager.lastMessage.collectAsState()
 
     var showQualityDialog by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
+    var showAudioBoostDialog by remember { mutableStateOf(false) }
     var showDownloadDialog by remember { mutableStateOf(false) }
     var descriptionExpanded by remember { mutableStateOf(false) }
 
@@ -327,6 +330,25 @@ fun WatchVideoScreen(
                                 Icon(
                                     imageVector = Icons.Filled.Speed,
                                     contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        )
+                    }
+                    item {
+                        val boostLabel = when {
+                            audioBoostMb <= 0 -> "Âm chuẩn"
+                            audioBoostMb == 450 -> "Âm +4.5dB"
+                            else -> "Âm +${audioBoostMb / 100}dB"
+                        }
+                        AssistChip(
+                            onClick = { showAudioBoostDialog = true },
+                            label = { Text(boostLabel) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = null,
+                                    tint = if (audioBoostMb > 0) TubeEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -667,6 +689,45 @@ fun WatchVideoScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showSpeedDialog = false }) { Text("Đóng") }
+            }
+        )
+    }
+
+    if (showAudioBoostDialog) {
+        val boostOptions = listOf(
+            0 to "Chuẩn gốc (0 dB)",
+            450 to "Tăng nhẹ (+4.5 dB · Mặc định như YouTube)",
+            800 to "Tăng mạnh (+8 dB · Cho video tiếng nhỏ)",
+            1200 to "Tối đa (+12 dB)"
+        )
+        AlertDialog(
+            onDismissRequest = { showAudioBoostDialog = false },
+            title = { Text("Tăng cường âm lượng") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    boostOptions.forEach { (gainMb, label) ->
+                        val selected = audioBoostMb == gainMb
+                        Surface(
+                            onClick = {
+                                TubePlaybackService.setAudioBoostMb(gainMb)
+                                showAudioBoostDialog = false
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAudioBoostDialog = false }) { Text("Đóng") }
             }
         )
     }

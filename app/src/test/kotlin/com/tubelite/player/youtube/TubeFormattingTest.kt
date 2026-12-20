@@ -117,9 +117,17 @@ class TubeFormattingTest {
         assertEquals("mashimorox3/TubeLite", OtaUpdateManager.DEFAULT_OTA_SOURCE)
 
         val ids = YouTubeExtractorService.categories.map { it.id }
-        assertTrue(ids.contains("shorts"))
         assertTrue(ids.contains("new_movies"))
         assertTrue(ids.contains("xuyen_khong"))
+
+        // Verify custom category add/remove/reset + default loudness boost
+        val added = TubeStorageRepository.addCustomCategory("Phim Kiếm Hiệp")
+        assertTrue(added != null)
+        assertTrue(TubeStorageRepository.customCategories.value.any { it.label == "Phim Kiếm Hiệp" })
+        TubeStorageRepository.removeCustomCategory(added!!.id)
+        assertFalse(TubeStorageRepository.customCategories.value.any { it.label == "Phim Kiếm Hiệp" })
+        TubeStorageRepository.resetCategoriesToDefault()
+        assertEquals(450, TubeStorageRepository.DEFAULT_AUDIO_BOOST_MB)
 
         val tempDir = Files.createTempDirectory("tubelite_ota_test").toFile()
         try {

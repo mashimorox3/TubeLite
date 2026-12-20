@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,19 +29,26 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -87,9 +95,16 @@ fun HomeFeedScreen(
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val history by TubeStorageRepository.watchHistory.collectAsState()
+    val categories by TubeStorageRepository.customCategories.collectAsState()
     val otaState by OtaUpdateManager.uiState.collectAsState()
 
-    var selectedCategory by remember { mutableStateOf(YouTubeExtractorService.categories.first()) }
+    var selectedCategoryId by remember { mutableStateOf(categories.firstOrNull()?.id ?: "trending") }
+    val selectedCategory = categories.firstOrNull { it.id == selectedCategoryId }
+        ?: categories.firstOrNull()
+        ?: TubeStorageRepository.defaultCategories.first()
+
+    var showManageTopicsDialog by remember { mutableStateOf(false) }
+    var newTopicInput by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var activeSearchTerm by remember { mutableStateOf<String?>(null) }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -281,23 +296,22 @@ fun HomeFeedScreen(
                     }
                 }
 
-                // Compact 30dp category pill tabs (including Shorts, Phim mới, Xuyên không)
+                // Compact 30dp customizable category pill tabs + "+ Chủ đề" manager chip
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(YouTubeExtractorService.categories, key = { it.id }) { cat ->
+                    items(categories, key = { it.id }) { cat ->
                         val selected = activeSearchTerm == null && selectedCategory.id == cat.id
-                        val isShortsChip = cat.id == "shorts"
                         Surface(
                             onClick = {
                                 activeSearchTerm = null
                                 searchQuery = ""
                                 suggestions = emptyList()
-                                selectedCategory = cat
+                                selectedCategoryId = cat.id
                             },
                             shape = RoundedCornerShape(15.dp),
-                            color = when {
-                                selected && isShortsChip -> TubeCrimson
-                                selected -> MaterialTheme.colorScheme.primaryContainer
-                                else -> MaterialTheme.colorScheme.surfaceContainerLow
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
                             },
                             border = if (selected) null else BorderStroke(
                                 0.8.dp,
@@ -313,11 +327,44 @@ fun HomeFeedScreen(
                                     text = cat.label,
                                     style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = when {
-                                        selected && isShortsChip -> MaterialTheme.colorScheme.onPrimary
-                                        selected -> MaterialTheme.colorScheme.onPrimaryContainer
-                                        else -> MaterialTheme.colorScheme.onSurface
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
                                     },
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "manage_topics_chip") {
+                        Surface(
+                            onClick = { showManageTopicsDialog = true },
+                            shape = RoundedCornerShape(15.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(
+                                0.8.dp,
+                                TubeEmerald.copy(alpha = 0.65f)
+                            ),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = "Tùy chỉnh chủ đề",
+                                    tint = TubeEmerald,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Chủ đề",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TubeEmerald,
                                     maxLines = 1
                                 )
                             }
@@ -513,5 +560,123 @@ fun HomeFeedScreen(
                 }
             }
         }
+    }
+
+    if (showManageTopicsDialog) {
+        AlertDialog(
+            onDismissRequest = { showManageTopicsDialog = false },
+            title = { Text("Tùy chỉnh từ khóa chủ đề") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = newTopicInput,
+                            onValueChange = { newTopicInput = it },
+                            placeholder = { Text("vd: Phim cổ trang, Lofi, Bóng đá...") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    val added = TubeStorageRepository.addCustomCategory(newTopicInput)
+                                    if (added != null) {
+                                        selectedCategoryId = added.id
+                                        activeSearchTerm = null
+                                        newTopicInput = ""
+                                    }
+                                }
+                            )
+                        )
+                        Button(
+                            onClick = {
+                                val added = TubeStorageRepository.addCustomCategory(newTopicInput)
+                                if (added != null) {
+                                    selectedCategoryId = added.id
+                                    activeSearchTerm = null
+                                    newTopicInput = ""
+                                }
+                            },
+                            enabled = newTopicInput.isNotBlank()
+                        ) {
+                            Text("Thêm")
+                        }
+                    }
+
+                    Text(
+                        text = "Danh sách chủ đề hiện tại (${categories.size}):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 240.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(categories, key = { it.id }) { cat ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cat.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (!cat.fallbackQuery.equals(cat.label, ignoreCase = true) && cat.id != "trending") {
+                                        Text(
+                                            text = cat.fallbackQuery,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (categories.size > 1) {
+                                    IconButton(
+                                        onClick = { TubeStorageRepository.removeCustomCategory(cat.id) }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Delete,
+                                            contentDescription = "Xóa chủ đề",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showManageTopicsDialog = false }) {
+                    Text("Xong")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        TubeStorageRepository.resetCategoriesToDefault()
+                        selectedCategoryId = TubeStorageRepository.defaultCategories.first().id
+                    }
+                ) {
+                    Text("Khôi phục mặc định")
+                }
+            }
+        )
     }
 }
