@@ -31,6 +31,8 @@ data class YtQualityOption(
     val height: Int,
     val videoUrl: String,
     val audioUrl: String? = null,
+    val downloadAudioUrl: String? = null,
+    val audioCodecLabel: String = "",
     val isHls: Boolean = false,
     val isAudioOnly: Boolean = false,
     val isLocalFile: Boolean = false

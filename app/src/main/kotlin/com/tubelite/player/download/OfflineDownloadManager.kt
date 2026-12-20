@@ -88,13 +88,19 @@ object OfflineDownloadManager {
             try {
                 updateProgress(details, quality, 0.02f, "Đang tăng tốc đa luồng (${quality.label})...")
 
-                if (quality.audioUrl.isNullOrBlank()) {
-                    val probe = ParallelDownloadEngine.probeStream(client, quality.videoUrl)
+                val effectiveAudioUrl = quality.downloadAudioUrl ?: quality.audioUrl
+                if (effectiveAudioUrl.isNullOrBlank() || quality.isAudioOnly) {
+                    val targetUrl = if (quality.isAudioOnly) {
+                        quality.downloadAudioUrl ?: quality.videoUrl
+                    } else {
+                        quality.videoUrl
+                    }
+                    val probe = ParallelDownloadEngine.probeStream(client, targetUrl)
                     val totalBytes = probe.totalBytes.coerceAtLeast(1L)
 
                     ParallelDownloadEngine.downloadToFile(
                         client = client,
-                        url = quality.videoUrl,
+                        url = targetUrl,
                         target = finalFile,
                         concurrency = 6,
                         preProbed = probe
@@ -117,7 +123,7 @@ object OfflineDownloadManager {
                             ParallelDownloadEngine.probeStream(client, quality.videoUrl)
                         }
                         val audioProbeDeferred = async(Dispatchers.IO) {
-                            ParallelDownloadEngine.probeStream(client, quality.audioUrl)
+                            ParallelDownloadEngine.probeStream(client, effectiveAudioUrl)
                         }
                         val videoProbe = videoProbeDeferred.await()
                         val audioProbe = audioProbeDeferred.await()
@@ -152,7 +158,7 @@ object OfflineDownloadManager {
                         val audioJob = async(Dispatchers.IO) {
                             ParallelDownloadEngine.downloadToFile(
                                 client = client,
-                                url = quality.audioUrl,
+                                url = effectiveAudioUrl,
                                 target = tempAudio,
                                 concurrency = 3,
                                 preProbed = audioProbe

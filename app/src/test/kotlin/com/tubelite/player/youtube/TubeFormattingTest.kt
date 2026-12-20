@@ -7,6 +7,8 @@ import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.download.ParallelDownloadEngine
 import com.tubelite.player.download.SmartWifiCacheManager
 import com.tubelite.player.ota.OtaUpdateManager
+import com.tubelite.player.player.AudioEnhancementEngine
+import com.tubelite.player.player.AudioEqMode
 import com.tubelite.player.player.DeviceCodecHelper
 import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.SmartNetworkLoadControl
@@ -198,5 +200,36 @@ class TubeFormattingTest {
         assertFalse(shouldKeepScreenAwake(isPlaying = false, isBuffering = false, isFullscreen = false, isAudioOnly = false))
         // Audio-only mode -> never force screen awake
         assertFalse(shouldKeepScreenAwake(isPlaying = true, isBuffering = false, isFullscreen = false, isAudioOnly = true))
+    }
+
+    @Test
+    fun detectsMusicGenresAndInterpolatesEqCurveSmoothly() {
+        assertEquals(
+            AudioEqMode.BASS_EDM,
+            AudioEnhancementEngine.detectGenreProfile("Nonstop Vinahouse 2026 Remix Bass Cực Mạnh", "DJ Channel")
+        )
+        assertEquals(
+            AudioEqMode.ACOUSTIC_BALLAD,
+            AudioEnhancementEngine.detectGenreProfile("Liên Khúc Nhạc Vàng Bolero Trữ Tình Hay Nhất", "Bolero Music")
+        )
+        assertEquals(
+            AudioEqMode.POP_HIFI,
+            AudioEnhancementEngine.detectGenreProfile("Sơn Tùng M-TP | Official MV", "Music Channel")
+        )
+        assertEquals(
+            AudioEqMode.LIVE_ROCK,
+            AudioEnhancementEngine.detectGenreProfile("Live Concert Symphony Orchestra Performance")
+        )
+        assertEquals(
+            AudioEqMode.VOICE_PODCAST,
+            AudioEnhancementEngine.detectGenreProfile("P1 Review Phim Xuyên Không Cổ Trang", "Review Phim")
+        )
+
+        // Verify log-frequency interpolation works cleanly for arbitrary band center frequencies
+        val bassProfile = AudioEnhancementEngine.acousticProfileFor(AudioEqMode.BASS_EDM)
+        val voiceProfile = AudioEnhancementEngine.acousticProfileFor(AudioEqMode.VOICE_PODCAST)
+        assertTrue(AudioEnhancementEngine.interpolateGainForFrequencyHz(60, bassProfile) >= 400)
+        assertTrue(AudioEnhancementEngine.interpolateGainForFrequencyHz(60, voiceProfile) < 0)
+        assertTrue(AudioEnhancementEngine.interpolateGainForFrequencyHz(3000, voiceProfile) > 250)
     }
 }

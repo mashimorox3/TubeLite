@@ -221,7 +221,8 @@ object SmartWifiCacheManager {
                     statusText = "Đang lưu đệm Wi-Fi (${activeQuality.label})..."
                 )
 
-                if (activeQuality.audioUrl.isNullOrBlank()) {
+                val muxAudioUrl = activeQuality.downloadAudioUrl ?: activeQuality.audioUrl
+                if (muxAudioUrl.isNullOrBlank()) {
                     val probe = ParallelDownloadEngine.probeStream(client, activeQuality.videoUrl)
                     if (probe.totalBytes > MAX_SINGLE_VIDEO_BYTES) return@launch
                     val total = probe.totalBytes
@@ -245,7 +246,7 @@ object SmartWifiCacheManager {
                             ParallelDownloadEngine.probeStream(client, activeQuality.videoUrl)
                         }
                         val aProbeDef = async(Dispatchers.IO) {
-                            ParallelDownloadEngine.probeStream(client, activeQuality.audioUrl)
+                            ParallelDownloadEngine.probeStream(client, muxAudioUrl)
                         }
                         val vProbe = vProbeDef.await()
                         val aProbe = aProbeDef.await()
@@ -278,7 +279,7 @@ object SmartWifiCacheManager {
                         val aJob = async(Dispatchers.IO) {
                             ParallelDownloadEngine.downloadToFile(
                                 client = client,
-                                url = activeQuality.audioUrl,
+                                url = muxAudioUrl,
                                 target = tempAudio,
                                 concurrency = 2,
                                 preProbed = aProbe

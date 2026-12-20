@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,11 +30,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Speed
@@ -80,6 +81,7 @@ import com.tubelite.player.data.YtPlaybackDetails
 import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.data.YtVideoItem
 import com.tubelite.player.download.OfflineDownloadManager
+import com.tubelite.player.player.AudioEqMode
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.TubePlayerSurface
 import com.tubelite.player.player.shouldKeepScreenAwake
@@ -126,6 +128,9 @@ fun WatchVideoScreen(
     val favorites by TubeStorageRepository.favoriteChannels.collectAsState()
     val bgPlayback by TubeStorageRepository.backgroundPlaybackEnabled.collectAsState()
     val audioBoostMb by TubeStorageRepository.audioBoostMb.collectAsState()
+    val audioEqMode by TubeStorageRepository.audioEqMode.collectAsState()
+    val activeEqProfile by TubePlaybackService.activeEqProfile.collectAsState()
+    val activeAudioCodec by TubePlaybackService.activeAudioCodec.collectAsState()
     val activeDownload by OfflineDownloadManager.activeDownload.collectAsState()
     val downloadMsg by OfflineDownloadManager.lastMessage.collectAsState()
 
@@ -358,19 +363,19 @@ fun WatchVideoScreen(
                         )
                     }
                     item {
-                        val boostLabel = when {
-                            audioBoostMb <= 0 -> "Âm chuẩn"
-                            audioBoostMb == 450 -> "Âm +4.5dB"
-                            else -> "Âm +${audioBoostMb / 100}dB"
+                        val eqLabel = if (audioEqMode == AudioEqMode.AUTO) {
+                            "EQ: ${activeEqProfile.shortLabel}"
+                        } else {
+                            "EQ: ${audioEqMode.shortLabel}"
                         }
                         AssistChip(
                             onClick = { showAudioBoostDialog = true },
-                            label = { Text(boostLabel) },
+                            label = { Text(eqLabel) },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                    imageVector = Icons.Filled.GraphicEq,
                                     contentDescription = null,
-                                    tint = if (audioBoostMb > 0) TubeEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (audioEqMode != AudioEqMode.FLAT) TubeEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -717,33 +722,105 @@ fun WatchVideoScreen(
 
     if (showAudioBoostDialog) {
         val boostOptions = listOf(
-            0 to "Chuẩn gốc (0 dB)",
-            450 to "Tăng nhẹ (+4.5 dB · Mặc định như YouTube)",
-            800 to "Tăng mạnh (+8 dB · Cho video tiếng nhỏ)",
-            1200 to "Tối đa (+12 dB)"
+            0 to "0 dB",
+            450 to "+4.5 dB",
+            800 to "+8 dB",
+            1200 to "+12 dB"
         )
         AlertDialog(
             onDismissRequest = { showAudioBoostDialog = false },
-            title = { Text("Tăng cường âm lượng") },
+            title = { Text("Âm thanh Hi-Fi & EQ thông minh") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    boostOptions.forEach { (gainMb, label) ->
-                        val selected = audioBoostMb == gainMb
-                        Surface(
-                            onClick = {
-                                TubePlaybackService.setAudioBoostMb(gainMb)
-                                showAudioBoostDialog = false
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                            modifier = Modifier.fillMaxWidth()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = TubeEmerald.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Text(
-                                text = label,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                text = "Giải mã: $activeAudioCodec",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TubeEmerald
                             )
+                            Text(
+                                text = if (audioEqMode == AudioEqMode.AUTO) {
+                                    "Tự nhận diện đang áp dụng: ${activeEqProfile.displayName}"
+                                } else {
+                                    "Đang chọn thủ công: ${audioEqMode.displayName}"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Tăng cường âm lượng (Loudness):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        boostOptions.forEach { (gainMb, label) ->
+                            val selected = audioBoostMb == gainMb
+                            Surface(
+                                onClick = { TubePlaybackService.setAudioBoostMb(gainMb) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "Cấu hình EQ & BassBoost:",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(AudioEqMode.entries, key = { it.id }) { mode ->
+                            val selected = audioEqMode == mode
+                            Surface(
+                                onClick = { TubePlaybackService.setAudioEqMode(mode) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                    Text(
+                                        text = if (selected) "${mode.displayName} ✓" else mode.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = mode.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                     }
                 }

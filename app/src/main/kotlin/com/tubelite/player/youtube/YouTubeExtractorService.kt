@@ -292,9 +292,24 @@ object YouTubeExtractorService {
             return result
         }
 
-        // Prefer ORIGINAL main audio track (never descriptive/low-volume DRC), M4A/AAC, highest bitrate
-        val bestM4aAudio: AudioStream? = info.audioStreams
+        val validAudioStreams = info.audioStreams
             .filter { it.isUrl && it.content.isNotBlank() && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+
+        // 1) Highest-fidelity audio for LIVE STREAMING: prefers ORIGINAL 48kHz Opus (itag 251 ~160kbps) or highest bitrate
+        val bestHiFiAudio: AudioStream? = validAudioStreams
+            .sortedWith(
+                compareByDescending<AudioStream> {
+                    it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL
+                }.thenByDescending {
+                    val isOpus = it.codec?.contains("opus", ignoreCase = true) == true ||
+                        it.format?.suffix?.equals("webm", ignoreCase = true) == true
+                    if (isOpus && it.averageBitrate >= 110) 2 else if (it.averageBitrate >= 120) 1 else 0
+                }.thenByDescending { it.averageBitrate }
+            )
+            .firstOrNull()
+
+        // 2) Best M4A/AAC audio specifically for MediaMuxer offline MP4/M4A downloads
+        val bestM4aAudio: AudioStream? = validAudioStreams
             .sortedWith(
                 compareByDescending<AudioStream> {
                     it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL
@@ -305,10 +320,14 @@ object YouTubeExtractorService {
             )
             .firstOrNull()
 
+        val streamAudio = bestHiFiAudio ?: bestM4aAudio
+        val muxAudio = bestM4aAudio ?: bestHiFiAudio
+        val streamAudioCodecLabel = streamAudio?.let { formatAudioCodecLabel(it) }.orEmpty()
+
         val seenHeights = HashSet<Int>()
 
-        // 1. Adaptive hardware-friendly HD/SD video (>=480p) + M4A audio (prefers H.264 -> HW VP9; avoids software AV1!)
-        val adaptiveSorted = if (bestM4aAudio != null) {
+        // 1. Adaptive hardware-friendly HD/SD video (>=480p) + Hi-Fi Opus/AAC audio (prefers H.264 -> HW VP9; avoids software AV1!)
+        val adaptiveSorted = if (streamAudio != null) {
             info.videoOnlyStreams
                 .filter {
                     it.isUrl && it.content.isNotBlank() &&
@@ -325,7 +344,7 @@ object YouTubeExtractorService {
             emptyList()
         }
 
-        if (bestM4aAudio != null) {
+        if (streamAudio != null) {
             for (vs in adaptiveSorted) {
                 if (vs.height < 480) continue
                 val codecScore = DeviceCodecHelper.scoreVideoCodec(vs.codec)
@@ -339,7 +358,9 @@ object YouTubeExtractorService {
                             label = "${vs.height}p$fpsSuffix",
                             height = vs.height,
                             videoUrl = vs.content,
-                            audioUrl = bestM4aAudio.content,
+                            audioUrl = streamAudio.content,
+                            downloadAudioUrl = muxAudio?.content,
+                            audioCodecLabel = streamAudioCodecLabel,
                             isHls = false
                         )
                     )
@@ -365,6 +386,7 @@ object YouTubeExtractorService {
                         height = vs.height,
                         videoUrl = vs.content,
                         audioUrl = null,
+                        audioCodecLabel = "AAC",
                         isHls = false
                     )
                 )
@@ -372,7 +394,7 @@ object YouTubeExtractorService {
         }
 
         // 2b. Any remaining lower adaptive streams (<480p) if not already covered by muxed
-        if (bestM4aAudio != null) {
+        if (streamAudio != null) {
             for (vs in adaptiveSorted) {
                 if (vs.height >= 480) continue
                 val codecScore = DeviceCodecHelper.scoreVideoCodec(vs.codec)
@@ -385,7 +407,9 @@ object YouTubeExtractorService {
                             label = "${vs.height}p$fpsSuffix",
                             height = vs.height,
                             videoUrl = vs.content,
-                            audioUrl = bestM4aAudio.content,
+                            audioUrl = streamAudio.content,
+                            downloadAudioUrl = muxAudio?.content,
+                            audioCodecLabel = streamAudioCodecLabel,
                             isHls = false
                         )
                     )
@@ -393,15 +417,17 @@ object YouTubeExtractorService {
             }
         }
 
-        // 3. Audio-Only option (great for listening with screen off or tiny offline music download!)
-        if (bestM4aAudio != null) {
+        // 3. Hi-Fi Audio-Only option (streams Opus 48kHz Hi-Fi, downloads M4A for offline listening!)
+        if (streamAudio != null) {
             result.add(
                 YtQualityOption(
                     id = "audio_only",
-                    label = "Chỉ âm thanh (${bestM4aAudio.averageBitrate}kbps)",
+                    label = "Chỉ âm thanh Hi-Fi ($streamAudioCodecLabel)",
                     height = 0,
-                    videoUrl = bestM4aAudio.content,
+                    videoUrl = streamAudio.content,
                     audioUrl = null,
+                    downloadAudioUrl = muxAudio?.content,
+                    audioCodecLabel = streamAudioCodecLabel,
                     isHls = false,
                     isAudioOnly = true
                 )
@@ -421,6 +447,14 @@ object YouTubeExtractorService {
         }
 
         return result.sortedWith(compareBy<YtQualityOption> { it.isAudioOnly }.thenByDescending { it.height })
+    }
+
+    private fun formatAudioCodecLabel(stream: AudioStream): String {
+        val isOpus = stream.codec?.contains("opus", ignoreCase = true) == true ||
+            stream.format?.suffix?.equals("webm", ignoreCase = true) == true
+        val codecName = if (isOpus) "Opus 48kHz" else "AAC"
+        val kbps = stream.averageBitrate
+        return if (kbps > 0) "$codecName ${kbps}kbps" else codecName
     }
 
     private fun StreamInfoItem.toYtVideoItem(

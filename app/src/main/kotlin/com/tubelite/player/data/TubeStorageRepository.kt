@@ -2,6 +2,7 @@ package com.tubelite.player.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.tubelite.player.player.AudioEqMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,7 @@ object TubeStorageRepository {
     private const val KEY_BG_PLAYBACK = "background_playback_enabled"
     private const val KEY_AUTO_QUALITY = "auto_quality_enabled"
     private const val KEY_AUDIO_BOOST_MB = "audio_boost_mb"
+    private const val KEY_AUDIO_EQ_MODE = "audio_eq_mode"
     private const val HISTORY_FILE = "watch_history.json"
     private const val FAVORITES_FILE = "favorite_channels.json"
     private const val OFFLINE_FILE = "offline_videos.json"
@@ -59,6 +61,9 @@ object TubeStorageRepository {
     private val _audioBoostMb = MutableStateFlow(DEFAULT_AUDIO_BOOST_MB)
     val audioBoostMb: StateFlow<Int> = _audioBoostMb.asStateFlow()
 
+    private val _audioEqMode = MutableStateFlow(AudioEqMode.AUTO)
+    val audioEqMode: StateFlow<AudioEqMode> = _audioEqMode.asStateFlow()
+
     private val _customCategories = MutableStateFlow<List<YtCategory>>(defaultCategories)
     val customCategories: StateFlow<List<YtCategory>> = _customCategories.asStateFlow()
 
@@ -80,6 +85,7 @@ object TubeStorageRepository {
         _backgroundPlaybackEnabled.value = prefs.getBoolean(KEY_BG_PLAYBACK, true)
         _autoQualityEnabled.value = prefs.getBoolean(KEY_AUTO_QUALITY, true)
         _audioBoostMb.value = prefs.getInt(KEY_AUDIO_BOOST_MB, DEFAULT_AUDIO_BOOST_MB).coerceIn(0, 1200)
+        _audioEqMode.value = AudioEqMode.fromId(prefs.getString(KEY_AUDIO_EQ_MODE, AudioEqMode.AUTO.id))
 
         loadHistoryFromDisk()
         loadFavoritesFromDisk()
@@ -106,6 +112,13 @@ object TubeStorageRepository {
         _audioBoostMb.value = clamped
         if (::prefs.isInitialized) {
             prefs.edit().putInt(KEY_AUDIO_BOOST_MB, clamped).apply()
+        }
+    }
+
+    fun setAudioEqMode(mode: AudioEqMode) {
+        _audioEqMode.value = mode
+        if (::prefs.isInitialized) {
+            prefs.edit().putString(KEY_AUDIO_EQ_MODE, mode.id).apply()
         }
     }
 

@@ -4,7 +4,6 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -69,8 +68,8 @@ class TubePlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private var bandwidthMeter: DefaultBandwidthMeter? = null
-    private var loudnessEnhancer: LoudnessEnhancer? = null
-    private var lastAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
+    private val audioEngine = AudioEnhancementEngine()
+    private var lastAutoDetectedGenre: AudioEqMode = AudioEqMode.BALANCED
     private var isShortMode: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -121,9 +120,12 @@ class TubePlaybackService : MediaSessionService() {
             isUnmeteredWifi = { SmartWifiCacheManager.isUnmeteredWifi.value }
         )
 
+        // Enable 32-bit Float PCM audio decoding for studio dynamic range & zero EQ/Bass distortion
         val renderersFactory = DefaultRenderersFactory(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setEnableDecoderFallback(true)
+            .setEnableAudioFloatOutput(true)
+            .setEnableAudioTrackPlaybackParams(true)
 
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
@@ -134,11 +136,11 @@ class TubePlaybackService : MediaSessionService() {
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
         player.volume = 1.0f
-        applyAudioBoostInternal(player.audioSessionId, TubeStorageRepository.audioBoostMb.value)
+        applyAudioEnhancementInternal(player.audioSessionId)
 
         player.addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                applyAudioBoostInternal(audioSessionId, TubeStorageRepository.audioBoostMb.value)
+                applyAudioEnhancementInternal(audioSessionId)
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
@@ -248,29 +250,42 @@ class TubePlaybackService : MediaSessionService() {
             player.release()
             release()
         }
-        runCatching { loudnessEnhancer?.release() }
-        loudnessEnhancer = null
-        lastAudioSessionId = C.AUDIO_SESSION_ID_UNSET
+        audioEngine.release()
         mediaSession = null
         exoPlayer = null
         bandwidthMeter = null
         super.onDestroy()
     }
 
-    internal fun applyAudioBoostInternal(audioSessionId: Int, gainMb: Int) {
-        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId == 0) return
-        val clamped = gainMb.coerceIn(0, 1200)
-        runCatching {
-            if (loudnessEnhancer == null || lastAudioSessionId != audioSessionId) {
-                runCatching { loudnessEnhancer?.release() }
-                loudnessEnhancer = LoudnessEnhancer(audioSessionId)
-                lastAudioSessionId = audioSessionId
-            }
-            loudnessEnhancer?.apply {
-                setTargetGain(clamped)
-                enabled = clamped > 0
-            }
+    internal fun applyAudioEnhancementInternal(audioSessionId: Int) {
+        val selectedMode = TubeStorageRepository.audioEqMode.value
+        val effective = if (selectedMode == AudioEqMode.AUTO) lastAutoDetectedGenre else selectedMode
+        _activeEqProfile.value = effective
+        audioEngine.attachAndApply(
+            audioSessionId = audioSessionId,
+            effectiveProfile = effective,
+            loudnessBoostMb = TubeStorageRepository.audioBoostMb.value
+        )
+    }
+
+    internal fun refreshAudioProfileForTrack(
+        title: String,
+        channelName: String,
+        description: String = "",
+        codecLabel: String = ""
+    ) {
+        lastAutoDetectedGenre = AudioEnhancementEngine.detectGenreProfile(
+            title = title,
+            channelName = channelName,
+            description = description
+        )
+        _activeAudioCodec.value = if (codecLabel.isNotBlank()) {
+            "$codecLabel · 32-bit Float"
+        } else {
+            "32-bit Float Hi-Fi"
         }
+        val sessionId = exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+        applyAudioEnhancementInternal(sessionId)
     }
 
     internal fun setVideoTrackEnabled(enabled: Boolean) {
@@ -426,6 +441,14 @@ class TubePlaybackService : MediaSessionService() {
         )
         _isPortraitVideo.value = details.url.contains("/shorts/", ignoreCase = true)
 
+        // Automatically tune hardware EQ + BassBoost + Virtualizer to match the song/video genre!
+        refreshAudioProfileForTrack(
+            title = details.title,
+            channelName = details.channelName,
+            description = details.description,
+            codecLabel = quality.audioCodecLabel
+        )
+
         player.playbackParameters = PlaybackParameters(speed)
         if (startPosMs > 0L) {
             player.setMediaSource(mediaSource, startPosMs)
@@ -565,6 +588,13 @@ class TubePlaybackService : MediaSessionService() {
         )
         _isPortraitVideo.value = item.videoUrl.contains("/shorts/", ignoreCase = true)
 
+        refreshAudioProfileForTrack(
+            title = item.title,
+            channelName = item.channelName,
+            description = "",
+            codecLabel = if (item.isAudioOnly) "M4A Offline" else "AAC Offline"
+        )
+
         player.playbackParameters = PlaybackParameters(speed)
         if (startPosMs > 0L) {
             player.setMediaSource(source, startPosMs)
@@ -634,6 +664,12 @@ class TubePlaybackService : MediaSessionService() {
         private val _estimatedBandwidthMbps = MutableStateFlow(0.0)
         val estimatedBandwidthMbps: StateFlow<Double> = _estimatedBandwidthMbps.asStateFlow()
 
+        private val _activeEqProfile = MutableStateFlow(AudioEqMode.BALANCED)
+        val activeEqProfile: StateFlow<AudioEqMode> = _activeEqProfile.asStateFlow()
+
+        private val _activeAudioCodec = MutableStateFlow("32-bit Float Hi-Fi")
+        val activeAudioCodec: StateFlow<String> = _activeAudioCodec.asStateFlow()
+
         fun isPortraitDimensions(width: Int, height: Int, rotationDegrees: Int): Boolean? {
             if (width <= 0 || height <= 0) return null
             val rotated = rotationDegrees == 90 || rotationDegrees == 270
@@ -699,7 +735,14 @@ class TubePlaybackService : MediaSessionService() {
             TubeStorageRepository.setAudioBoostMb(gainMb)
             val svc = serviceInstance ?: return
             val sessionId = svc.exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
-            svc.applyAudioBoostInternal(sessionId, TubeStorageRepository.audioBoostMb.value)
+            svc.applyAudioEnhancementInternal(sessionId)
+        }
+
+        fun setAudioEqMode(mode: AudioEqMode) {
+            TubeStorageRepository.setAudioEqMode(mode)
+            val svc = serviceInstance ?: return
+            val sessionId = svc.exoPlayer?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+            svc.applyAudioEnhancementInternal(sessionId)
         }
 
         fun pauseIfShortMode() {
