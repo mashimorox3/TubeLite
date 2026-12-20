@@ -14,7 +14,9 @@ import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.shouldKeepScreenAwake
+import com.tubelite.player.ui.vault.PrivateHubExtractor
 import com.tubelite.player.ui.vault.PrivateVaultFilter
+import com.tubelite.player.ui.vault.VaultStoryboardSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -247,5 +249,37 @@ class TubeFormattingTest {
         assertTrue(PrivateVaultFilter.isBlockedAdUrl("https://ads.trafficjunky.net/banner.js"))
         assertTrue(PrivateVaultFilter.isBlockedAdUrl("https://syndication.exoclick.com/pop"))
         assertFalse(PrivateVaultFilter.isBlockedAdUrl("https://www.pornhub.com/view_video.php?viewkey=123"))
+    }
+
+    @Test
+    fun parsesPrivateHubListingFlashvarsAndStoryboardCoordinates() {
+        val sampleHtml = """
+            <li data-video-vkey="ph65abc12345">
+              <img data-thumb_url="https://ei.phncdn.com/videos/demo/thumb.jpg" />
+              <var class="duration">12:34</var>
+              <span class="title"><a href="/view_video.php?viewkey=ph65abc12345" title="Sample Native Video">Sample Native Video</a></span>
+              <span class="views"><var>1.2M</var></span>
+            </li>
+        """.trimIndent()
+        val parsed = PrivateHubExtractor.parseListingHtml(sampleHtml)
+        assertEquals(1, parsed.size)
+        assertEquals("ph65abc12345", parsed[0].viewkey)
+        assertEquals("Sample Native Video", parsed[0].title)
+        assertEquals("12:34", parsed[0].durationText)
+
+        val scriptHtml = """<script>var flashvars_998877 = {"video_title":"Demo","video_duration":600,"nested":{"a":1}}; var next = 2;</script>"""
+        val extracted = PrivateHubExtractor.extractFlashvarsJson(scriptHtml)
+        assertTrue(extracted != null && extracted.contains("\"video_duration\":600"))
+
+        val spec = VaultStoryboardSpec(
+            urlPattern = "https://ei.phncdn.com/v/S{0}.jpg",
+            samplingFrequencySec = 10,
+            thumbWidth = 160,
+            thumbHeight = 90
+        )
+        // At 265s with 10s sampling -> frame 26 -> sheet 1 (25 tiles/sheet), tile 1
+        val (sheetUrl, tileIdx) = PrivateHubExtractor.resolveStoryboardCoordinates(spec, 265L, 25)
+        assertEquals("https://ei.phncdn.com/v/S1.jpg", sheetUrl)
+        assertEquals(1, tileIdx)
     }
 }
