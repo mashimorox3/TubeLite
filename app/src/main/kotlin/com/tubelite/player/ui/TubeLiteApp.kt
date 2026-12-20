@@ -66,6 +66,7 @@ import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
 import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.data.YtVideoItem
+import com.tubelite.player.download.SmartWifiCacheManager
 import com.tubelite.player.ota.OtaUpdateManager
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.ui.channels.FavoriteChannelsScreen
@@ -120,6 +121,7 @@ fun TubeLiteApp() {
     ) { /* optional */ }
 
     LaunchedEffect(Unit) {
+        SmartWifiCacheManager.init(context)
         TubePlaybackService.ensureSessionConnected(context)
         OtaUpdateManager.autoCheckIfDue(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -146,6 +148,17 @@ fun TubeLiteApp() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    fun openOfflineVideo(item: OfflineVideoItem) {
+        isWatchScreenOpen = true
+        currentVideoUrl = item.videoUrl
+        onlineDetails = null
+        offlineItem = item
+        isLoadingWatch = false
+        watchError = null
+        TubePlaybackService.clearError()
+        TubePlaybackService.playOffline(context, item, speed = playbackSpeed)
+    }
+
     fun openOnlineVideo(video: YtVideoItem) {
         isWatchScreenOpen = true
         currentVideoUrl = video.url
@@ -155,6 +168,13 @@ fun TubeLiteApp() {
 
         // If this exact video is already playing in background, just reopen the watch screen instantly!
         if (onlineDetails?.url == video.url && nowPlaying?.videoUrl == video.url) {
+            return
+        }
+
+        // If this video is already cached via Smart Wi-Fi Cache (within 7 days), play locally at 0 KB mobile data!
+        val cachedWifi = SmartWifiCacheManager.findValidCache(video.url)
+        if (cachedWifi != null) {
+            openOfflineVideo(cachedWifi.toOfflineVideoItem())
             return
         }
 
@@ -176,17 +196,6 @@ fun TubeLiteApp() {
             }
             isLoadingWatch = false
         }
-    }
-
-    fun openOfflineVideo(item: OfflineVideoItem) {
-        isWatchScreenOpen = true
-        currentVideoUrl = item.videoUrl
-        onlineDetails = null
-        offlineItem = item
-        isLoadingWatch = false
-        watchError = null
-        TubePlaybackService.clearError()
-        TubePlaybackService.playOffline(context, item, speed = playbackSpeed)
     }
 
     val showBottomBar = !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)

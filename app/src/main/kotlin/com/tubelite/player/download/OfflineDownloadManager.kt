@@ -4,33 +4,35 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaMuxer
+import android.os.SystemClock
 import com.tubelite.player.data.ActiveDownloadState
 import com.tubelite.player.data.OfflineVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
 import com.tubelite.player.data.YtQualityOption
-import com.tubelite.player.youtube.NewPipeOkHttpDownloader
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Downloads YouTube videos (MP4) or audio-only tracks (M4A) for 100% offline playback.
- * Uses Android's native MediaExtractor + MediaMuxer to combine separate 720p/1080p adaptive
- * video and audio tracks cleanly on-device with zero external native binaries.
+ * Maximum-speed offline downloader (MP4 / M4A):
+ * - Uses ParallelDownloadEngine (6 concurrent 2MB Range connections over dedicated HTTP pool)
+ * - Downloads adaptive video and audio streams SIMULTANEOUSLY to saturate full Wi-Fi / 5G speed
+ * - Uses Android's native MediaExtractor + MediaMuxer on-device with zero external native binaries
  */
 object OfflineDownloadManager {
 
@@ -78,28 +80,100 @@ object OfflineDownloadManager {
             val tempVideo = File(outDir, "$id.vtmp")
             val tempAudio = File(outDir, "$id.atmp")
 
+            val client = YouTubeExtractorService.downloader.downloadClient
+            val startTimeMs = SystemClock.elapsedRealtime()
+            val downloadedBytes = AtomicLong(0L)
+            val lastEmitTimeMs = AtomicLong(0L)
+
             try {
+                updateProgress(details, quality, 0.02f, "Đang tăng tốc đa luồng (${quality.label})...")
+
                 if (quality.audioUrl.isNullOrBlank()) {
-                    // Single progressive MP4 or M4A audio file
-                    updateProgress(details, quality, 0.02f, "Đang tải ${quality.label}...")
-                    downloadUrlToFile(quality.videoUrl, finalFile) { frac ->
-                        updateProgress(details, quality, frac, "Đang tải ${(frac * 100).toInt()}%...")
+                    val probe = ParallelDownloadEngine.probeStream(client, quality.videoUrl)
+                    val totalBytes = probe.totalBytes.coerceAtLeast(1L)
+
+                    ParallelDownloadEngine.downloadToFile(
+                        client = client,
+                        url = quality.videoUrl,
+                        target = finalFile,
+                        concurrency = 6,
+                        preProbed = probe
+                    ) { delta ->
+                        val done = downloadedBytes.addAndGet(delta).coerceAtLeast(0L)
+                        emitThrottledSpeedProgress(
+                            details = details,
+                            quality = quality,
+                            doneBytes = done,
+                            totalBytes = if (probe.totalBytes > 0L) totalBytes else -1L,
+                            maxFraction = 0.98f,
+                            startTimeMs = startTimeMs,
+                            lastEmitTimeMs = lastEmitTimeMs
+                        )
                     }
                 } else {
-                    // Adaptive high-res video + audio -> download both then mux with MediaMuxer
-                    updateProgress(details, quality, 0.02f, "Đang tải hình ảnh (${quality.label})...")
-                    downloadUrlToFile(quality.videoUrl, tempVideo) { frac ->
-                        val total = frac * 0.72f
-                        updateProgress(details, quality, total, "Đang tải hình ảnh ${(total * 100).toInt()}%...")
+                    // Probe & download video + audio streams IN PARALLEL at full line rate!
+                    coroutineScope {
+                        val videoProbeDeferred = async(Dispatchers.IO) {
+                            ParallelDownloadEngine.probeStream(client, quality.videoUrl)
+                        }
+                        val audioProbeDeferred = async(Dispatchers.IO) {
+                            ParallelDownloadEngine.probeStream(client, quality.audioUrl)
+                        }
+                        val videoProbe = videoProbeDeferred.await()
+                        val audioProbe = audioProbeDeferred.await()
+
+                        val combinedTotal = if (videoProbe.totalBytes > 0L && audioProbe.totalBytes > 0L) {
+                            videoProbe.totalBytes + audioProbe.totalBytes
+                        } else {
+                            -1L
+                        }
+
+                        val videoJob = async(Dispatchers.IO) {
+                            ParallelDownloadEngine.downloadToFile(
+                                client = client,
+                                url = quality.videoUrl,
+                                target = tempVideo,
+                                concurrency = 6,
+                                preProbed = videoProbe
+                            ) { delta ->
+                                val done = downloadedBytes.addAndGet(delta).coerceAtLeast(0L)
+                                emitThrottledSpeedProgress(
+                                    details = details,
+                                    quality = quality,
+                                    doneBytes = done,
+                                    totalBytes = combinedTotal,
+                                    maxFraction = 0.93f,
+                                    startTimeMs = startTimeMs,
+                                    lastEmitTimeMs = lastEmitTimeMs
+                                )
+                            }
+                        }
+
+                        val audioJob = async(Dispatchers.IO) {
+                            ParallelDownloadEngine.downloadToFile(
+                                client = client,
+                                url = quality.audioUrl,
+                                target = tempAudio,
+                                concurrency = 3,
+                                preProbed = audioProbe
+                            ) { delta ->
+                                val done = downloadedBytes.addAndGet(delta).coerceAtLeast(0L)
+                                emitThrottledSpeedProgress(
+                                    details = details,
+                                    quality = quality,
+                                    doneBytes = done,
+                                    totalBytes = combinedTotal,
+                                    maxFraction = 0.93f,
+                                    startTimeMs = startTimeMs,
+                                    lastEmitTimeMs = lastEmitTimeMs
+                                )
+                            }
+                        }
+
+                        awaitAll(videoJob, audioJob)
                     }
 
-                    updateProgress(details, quality, 0.74f, "Đang tải âm thanh...")
-                    downloadUrlToFile(quality.audioUrl, tempAudio) { frac ->
-                        val total = 0.72f + frac * 0.20f
-                        updateProgress(details, quality, total, "Đang tải âm thanh ${(total * 100).toInt()}%...")
-                    }
-
-                    updateProgress(details, quality, 0.94f, "Đang ghép hình & tiếng (MP4)...")
+                    updateProgress(details, quality, 0.95f, "Đang ghép hình & tiếng (MP4)...")
                     muxVideoAndAudio(tempVideo, tempAudio, finalFile)
                 }
 
@@ -122,7 +196,9 @@ object OfflineDownloadManager {
                         downloadedAtMillis = System.currentTimeMillis()
                     )
                 )
-                _lastMessage.value = "Đã tải xong: ${details.title} (${quality.label})"
+                val elapsedSec = ((SystemClock.elapsedRealtime() - startTimeMs) / 1000.0).coerceAtLeast(0.5)
+                val avgSpeed = ParallelDownloadEngine.formatSpeed(finalFile.length() / elapsedSec)
+                _lastMessage.value = "Đã tải xong: ${details.title} (${quality.label} · TB $avgSpeed)"
             } catch (_: CancellationException) {
                 finalFile.delete()
             } catch (e: Exception) {
@@ -134,6 +210,42 @@ object OfflineDownloadManager {
                 _activeDownload.value = null
                 activeJob = null
             }
+        }
+    }
+
+    private fun emitThrottledSpeedProgress(
+        details: YtPlaybackDetails,
+        quality: YtQualityOption,
+        doneBytes: Long,
+        totalBytes: Long,
+        maxFraction: Float,
+        startTimeMs: Long,
+        lastEmitTimeMs: AtomicLong
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastEmitTimeMs.get()
+        if (now - prev < 180L) return
+        if (!lastEmitTimeMs.compareAndSet(prev, now)) return
+
+        val elapsedSec = ((now - startTimeMs) / 1000.0).coerceAtLeast(0.2)
+        val speedStr = ParallelDownloadEngine.formatSpeed(doneBytes / elapsedSec)
+        if (totalBytes > 0L) {
+            val rawFrac = (doneBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            val pct = (rawFrac * 100).toInt()
+            updateProgress(
+                details = details,
+                quality = quality,
+                progress = rawFrac * maxFraction,
+                status = "Đang tải $pct% · $speedStr"
+            )
+        } else {
+            val loadedMb = YouTubeExtractorService.formatFileSize(doneBytes)
+            updateProgress(
+                details = details,
+                quality = quality,
+                progress = 0.5f,
+                status = "Đã tải $loadedMb · $speedStr"
+            )
         }
     }
 
@@ -152,47 +264,7 @@ object OfflineDownloadManager {
         )
     }
 
-    private suspend fun downloadUrlToFile(
-        url: String,
-        target: File,
-        onProgress: (Float) -> Unit
-    ) {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", NewPipeOkHttpDownloader.USER_AGENT)
-            .build()
-
-        YouTubeExtractorService.downloader.client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("HTTP ${response.code}")
-            }
-            val body = response.body ?: throw IllegalStateException("Phản hồi rỗng")
-            val contentLength = body.contentLength()
-            var copied = 0L
-            var lastReported = 0L
-            val buffer = ByteArray(32 * 1024)
-
-            body.byteStream().use { input ->
-                FileOutputStream(target).use { output ->
-                    while (true) {
-                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        copied += read
-                        if (contentLength > 0L && copied - lastReported >= 128 * 1024L) {
-                            lastReported = copied
-                            onProgress((copied.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f))
-                        }
-                    }
-                    output.flush()
-                }
-            }
-            onProgress(1f)
-        }
-    }
-
-    private fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File) {
+    internal fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File) {
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
         var muxer: MediaMuxer? = null

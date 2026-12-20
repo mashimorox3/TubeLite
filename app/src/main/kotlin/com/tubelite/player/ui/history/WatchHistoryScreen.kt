@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,8 +34,10 @@ import androidx.compose.ui.unit.dp
 import com.tubelite.player.BuildConfig
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtVideoItem
+import com.tubelite.player.download.SmartWifiCacheManager
 import com.tubelite.player.ui.components.CompactVideoRow
 import com.tubelite.player.ui.ota.TubeOtaUpdateCard
+import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
 import com.tubelite.player.youtube.YouTubeExtractorService
 
@@ -45,6 +48,8 @@ fun WatchHistoryScreen(
 ) {
     val history by TubeStorageRepository.watchHistory.collectAsState()
     val bgPlayback by TubeStorageRepository.backgroundPlaybackEnabled.collectAsState()
+    val cachedVideos by SmartWifiCacheManager.cachedVideos.collectAsState()
+    val cacheBytes = cachedVideos.sumOf { it.fileSizeBytes }
 
     Column(
         modifier = modifier
@@ -123,6 +128,46 @@ fun WatchHistoryScreen(
                     checked = bgPlayback,
                     onCheckedChange = { TubeStorageRepository.setBackgroundPlaybackEnabled(it) }
                 )
+            }
+        }
+
+        // Quick Smart Wi-Fi Cache storage clear card
+        if (cachedVideos.isNotEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DeleteSweep,
+                        contentDescription = null,
+                        tint = TubeCrimson
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Bộ nhớ đệm Wi-Fi (${cachedVideos.size} video)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Đang dùng ${YouTubeExtractorService.formatFileSize(cacheBytes)} · Tự xóa sau 7 ngày",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = { SmartWifiCacheManager.clearAllCachedVideos() }) {
+                        Text("Dọn cache", color = TubeCrimson)
+                    }
+                }
             }
         }
 

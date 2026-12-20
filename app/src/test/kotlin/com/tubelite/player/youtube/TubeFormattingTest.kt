@@ -1,11 +1,15 @@
 package com.tubelite.player.youtube
 
+import com.tubelite.player.data.CachedWifiVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.WatchHistoryEntry
 import com.tubelite.player.data.YtQualityOption
+import com.tubelite.player.download.ParallelDownloadEngine
+import com.tubelite.player.download.SmartWifiCacheManager
 import com.tubelite.player.ota.OtaUpdateManager
 import com.tubelite.player.player.DeviceCodecHelper
 import com.tubelite.player.player.NetworkQualitySelector
+import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -129,5 +133,50 @@ class TubeFormattingTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun buildsExactParallelChunkRangesAndFormatsSpeed() {
+        val ranges = ParallelDownloadEngine.buildChunkRanges(totalLength = 5_000_000L, chunkSizeBytes = 2_000_000L)
+        assertEquals(3, ranges.size)
+        assertEquals(0L..1_999_999L, ranges[0])
+        assertEquals(2_000_000L..3_999_999L, ranges[1])
+        assertEquals(4_000_000L..4_999_999L, ranges[2])
+        assertEquals(52_428_800L, ParallelDownloadEngine.parseTotalSizeFromContentRange("bytes 0-0/52428800"))
+        assertEquals("12.5 MB/s", ParallelDownloadEngine.formatSpeed(12.5 * 1024.0 * 1024.0))
+    }
+
+    @Test
+    fun partitionsExpiredWifiCacheEntriesAfter7DaysAndEnforcesCellularDataSaverBuffer() {
+        val now = 1_000_000_000_000L
+        val validItem = CachedWifiVideoItem(
+            videoId = "abc12345678",
+            videoUrl = "https://youtube.com/watch?v=abc12345678",
+            title = "Valid",
+            channelName = "Ch",
+            thumbnailUrl = "",
+            filePath = "/tmp/valid.mp4",
+            qualityLabel = "720p",
+            durationSeconds = 300L,
+            fileSizeBytes = 20_000_000L,
+            cachedAtMillis = now - 2L * 86_400_000L,
+            expiresAtMillis = now + 5L * 86_400_000L
+        )
+        val expiredItem = validItem.copy(
+            videoId = "old12345678",
+            expiresAtMillis = now - 1_000L
+        )
+
+        val (valid, expired) = SmartWifiCacheManager.partitionExpiredEntries(listOf(validItem, expiredItem), now)
+        assertEquals(1, valid.size)
+        assertEquals("abc12345678", valid[0].videoId)
+        assertEquals(1, expired.size)
+        assertEquals("old12345678", expired[0].videoId)
+        assertEquals(5, SmartWifiCacheManager.remainingDays(validItem.expiresAtMillis, now))
+        assertEquals(0, SmartWifiCacheManager.remainingDays(expiredItem.expiresAtMillis, now))
+
+        // Cellular buffer must stay strictly smaller than Wi-Fi buffer to save mobile data
+        assertTrue(SmartNetworkLoadControl.CELLULAR_MAX_BUFFER_MS < SmartNetworkLoadControl.WIFI_MAX_BUFFER_MS)
+        assertTrue(SmartNetworkLoadControl.CELLULAR_MAX_BUFFER_MS <= 10_000)
     }
 }

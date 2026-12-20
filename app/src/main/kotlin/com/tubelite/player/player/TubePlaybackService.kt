@@ -21,7 +21,6 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -36,6 +35,7 @@ import com.tubelite.player.MainActivity
 import com.tubelite.player.data.OfflineVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
+import com.tubelite.player.download.SmartWifiCacheManager
 import com.tubelite.player.youtube.NewPipeOkHttpDownloader
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,6 +93,7 @@ class TubePlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         TubeStorageRepository.init(this)
+        SmartWifiCacheManager.init(this)
 
         val meter = DefaultBandwidthMeter.Builder(this).build()
         meter.addEventListener(mainHandler) { _, bytesTransferred, bitrateEstimate ->
@@ -108,17 +109,12 @@ class TubePlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
-        // Tuned LoadControl: 1s instant playback start + 15-35s buffer cushion + 5s back-buffer
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                15_000, // minBufferMs
-                35_000, // maxBufferMs
-                1_000,  // bufferForPlaybackMs (fast start!)
-                2_000   // bufferForPlaybackAfterRebufferMs
-            )
-            .setBackBuffer(5_000, true)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
+        // Smart Network-Aware LoadControl:
+        // - Cellular (4G/5G): strict 4s-10s buffer (never pre-loads the entire video, saving mobile data!)
+        // - Wi-Fi: generous 20s-50s buffer for silky instant scrubbing
+        val loadControl = SmartNetworkLoadControl(
+            isUnmeteredWifi = { SmartWifiCacheManager.isUnmeteredWifi.value }
+        )
 
         val renderersFactory = DefaultRenderersFactory(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
@@ -148,11 +144,21 @@ class TubePlaybackService : MediaSessionService() {
                 _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 when (playbackState) {
                     Player.STATE_READY -> {
+                        val firstReady = !hasReachedReadyForCurrentMedia
                         hasReachedReadyForCurrentMedia = true
                         if (pendingSeekAfterReadyMs > 0L) {
                             val target = pendingSeekAfterReadyMs
                             pendingSeekAfterReadyMs = 0L
                             player.seekTo(target)
+                        }
+                        // On Wi-Fi, automatically cache this watched video at full speed for 7-day offline replay
+                        // (NEVER runs on Cellular/4G/5G mobile data!)
+                        if (firstReady) {
+                            val details = currentOnlineDetails
+                            val quality = details?.qualities?.getOrNull(currentQualityIndex)
+                            if (details != null && quality != null) {
+                                SmartWifiCacheManager.maybeAutoCacheOnWifi(this@TubePlaybackService, details, quality)
+                            }
                         }
                     }
                     Player.STATE_BUFFERING -> {

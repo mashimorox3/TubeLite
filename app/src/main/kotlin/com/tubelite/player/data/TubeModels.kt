@@ -93,6 +93,34 @@ data class OfflineVideoItem(
     val downloadedAtMillis: Long
 )
 
+data class CachedWifiVideoItem(
+    val videoId: String,
+    val videoUrl: String,
+    val title: String,
+    val channelName: String,
+    val thumbnailUrl: String,
+    val filePath: String,
+    val qualityLabel: String,
+    val durationSeconds: Long,
+    val fileSizeBytes: Long,
+    val cachedAtMillis: Long,
+    val expiresAtMillis: Long
+) {
+    fun toOfflineVideoItem(): OfflineVideoItem = OfflineVideoItem(
+        id = "cache_$videoId",
+        videoUrl = videoUrl,
+        title = title,
+        channelName = channelName,
+        thumbnailUrl = thumbnailUrl,
+        filePath = filePath,
+        qualityLabel = "$qualityLabel · Cache Wi-Fi",
+        isAudioOnly = false,
+        durationSeconds = durationSeconds,
+        fileSizeBytes = fileSizeBytes,
+        downloadedAtMillis = cachedAtMillis
+    )
+}
+
 data class ActiveDownloadState(
     val videoUrl: String,
     val title: String,
