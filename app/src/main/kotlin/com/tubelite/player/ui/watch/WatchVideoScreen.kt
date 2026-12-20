@@ -85,6 +85,7 @@ import com.tubelite.player.ui.components.CompactVideoRow
 import com.tubelite.player.ui.theme.TubeCrimson
 import com.tubelite.player.ui.theme.TubeEmerald
 import com.tubelite.player.youtube.YouTubeExtractorService
+import java.util.Locale
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -99,9 +100,12 @@ fun WatchVideoScreen(
     isLoading: Boolean,
     loadError: String?,
     selectedQualityIndex: Int,
+    autoQualityEnabled: Boolean,
+    estimatedBandwidthMbps: Double,
     playbackSpeed: Float,
     isFullscreen: Boolean,
     onFullscreenChange: (Boolean) -> Unit,
+    onSelectAutoQuality: () -> Unit,
     onSelectQuality: (Int, YtQualityOption) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onOpenRelatedVideo: (YtVideoItem) -> Unit,
@@ -295,14 +299,20 @@ fun WatchVideoScreen(
                         )
                     }
                     if (activeQuality != null) {
+                        val chipLabel = if (autoQualityEnabled && !activeQuality.isAudioOnly && !activeQuality.isHls) {
+                            "Tự động (${activeQuality.label})"
+                        } else {
+                            activeQuality.label
+                        }
                         item {
                             AssistChip(
                                 onClick = { showQualityDialog = true },
-                                label = { Text(activeQuality.label) },
+                                label = { Text(chipLabel) },
                                 leadingIcon = {
                                     Icon(
                                         imageVector = Icons.Filled.HighQuality,
                                         contentDescription = null,
+                                        tint = if (autoQualityEnabled) TubeEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -554,26 +564,67 @@ fun WatchVideoScreen(
     }
 
     if (showQualityDialog && onlineDetails != null) {
+        val hasVideoStreams = onlineDetails.qualities.any { !it.isAudioOnly && !it.isHls }
         AlertDialog(
             onDismissRequest = { showQualityDialog = false },
             title = { Text("Chọn chất lượng phát") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (hasVideoStreams) {
+                        val speedHint = if (estimatedBandwidthMbps > 0.1) {
+                            String.format(Locale.US, " · Mạng ~%.1f Mbps", estimatedBandwidthMbps)
+                        } else ""
+                        val autoSubtitle = if (autoQualityEnabled && activeQuality != null) {
+                            "Đang phát ${activeQuality.label}$speedHint"
+                        } else {
+                            "Ưu tiên độ phân giải cao theo tốc độ mạng$speedHint"
+                        }
+                        Surface(
+                            onClick = {
+                                onSelectAutoQuality()
+                                showQualityDialog = false
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (autoQualityEnabled) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = if (autoQualityEnabled) "Tự động · Ưu tiên nét cao (Đang bật)" else "Tự động · Ưu tiên nét cao",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = if (autoQualityEnabled) FontWeight.Bold else FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = autoSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    }
+
                     onlineDetails.qualities.forEachIndexed { idx, q ->
-                        val selected = idx == selectedQualityIndex
+                        val isCurrentStream = idx == selectedQualityIndex
+                        val isManualSelected = !autoQualityEnabled && isCurrentStream
+                        val suffix = when {
+                            isManualSelected -> " (Đang chọn)"
+                            autoQualityEnabled && isCurrentStream -> " (Tự động)"
+                            else -> ""
+                        }
                         Surface(
                             onClick = {
                                 onSelectQuality(idx, q)
                                 showQualityDialog = false
                             },
                             shape = RoundedCornerShape(10.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                            color = if (isManualSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = if (selected) "${q.label} (Đang chọn)" else q.label,
+                                text = "${q.label}$suffix",
                                 style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                fontWeight = if (isManualSelected || (autoQualityEnabled && isCurrentStream)) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                             )
                         }

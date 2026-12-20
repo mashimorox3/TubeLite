@@ -186,9 +186,11 @@ object YouTubeExtractorService {
                     throw IllegalStateException("Không tìm thấy luồng phát khả dụng cho video này.")
                 }
 
-                // Prefer 720p video as default (sharp, low battery)
-                val defaultIdx = qualities.indexOfFirst { !it.isAudioOnly && it.height in 480..720 }
-                    .takeIf { it >= 0 } ?: 0
+                // Default index prefers highest smooth quality (up to 1080p); Auto mode refines by network speed
+                val defaultIdx = qualities.indexOfFirst { !it.isAudioOnly && it.height in 720..1080 }
+                    .takeIf { it >= 0 }
+                    ?: qualities.indexOfFirst { !it.isAudioOnly }.takeIf { it >= 0 }
+                    ?: 0
 
                 val related = info.relatedItems
                     .filterIsInstance<StreamInfoItem>()
@@ -251,9 +253,9 @@ object YouTubeExtractorService {
 
         val seenHeights = HashSet<Int>()
 
-        // 1. Adaptive hardware-friendly video + M4A audio (strictly prefers H.264 -> HW VP9; avoids software AV1!)
-        if (bestM4aAudio != null) {
-            val adaptive = info.videoOnlyStreams
+        // 1. Adaptive hardware-friendly HD/SD video (>=480p) + M4A audio (prefers H.264 -> HW VP9; avoids software AV1!)
+        val adaptiveSorted = if (bestM4aAudio != null) {
+            info.videoOnlyStreams
                 .filter {
                     it.isUrl && it.content.isNotBlank() &&
                         it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
@@ -265,8 +267,13 @@ object YouTubeExtractorService {
                         // Prefer smooth, battery-friendly 30fps over 60fps for same resolution & codec
                         .thenBy { if (it.fps >= 50) 1 else 0 }
                 )
+        } else {
+            emptyList()
+        }
 
-            for (vs in adaptive) {
+        if (bestM4aAudio != null) {
+            for (vs in adaptiveSorted) {
+                if (vs.height < 480) continue
                 val codecScore = DeviceCodecHelper.scoreVideoCodec(vs.codec)
                 // Skip software AV1 if any better resolution/stream exists
                 if (codecScore < 0 && seenHeights.isNotEmpty()) continue
@@ -286,7 +293,7 @@ object YouTubeExtractorService {
             }
         }
 
-        // 2. Muxed progressive streams
+        // 2. Muxed progressive streams (e.g., single-file 360p MP4 — super reliable fallback for seeking & resuming!)
         val muxed = info.videoStreams
             .filter {
                 it.isUrl && it.content.isNotBlank() &&
@@ -307,6 +314,28 @@ object YouTubeExtractorService {
                         isHls = false
                     )
                 )
+            }
+        }
+
+        // 2b. Any remaining lower adaptive streams (<480p) if not already covered by muxed
+        if (bestM4aAudio != null) {
+            for (vs in adaptiveSorted) {
+                if (vs.height >= 480) continue
+                val codecScore = DeviceCodecHelper.scoreVideoCodec(vs.codec)
+                if (codecScore < 0 && seenHeights.isNotEmpty()) continue
+                if (seenHeights.add(vs.height)) {
+                    val fpsSuffix = if (vs.fps >= 50) "60" else ""
+                    result.add(
+                        YtQualityOption(
+                            id = "adaptive_${vs.height}_${vs.fps}",
+                            label = "${vs.height}p$fpsSuffix",
+                            height = vs.height,
+                            videoUrl = vs.content,
+                            audioUrl = bestM4aAudio.content,
+                            isHls = false
+                        )
+                    )
+                }
             }
         }
 

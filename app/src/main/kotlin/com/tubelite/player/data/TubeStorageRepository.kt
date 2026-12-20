@@ -23,6 +23,7 @@ object TubeStorageRepository {
 
     private const val PREFS_NAME = "tubelite_prefs"
     private const val KEY_BG_PLAYBACK = "background_playback_enabled"
+    private const val KEY_AUTO_QUALITY = "auto_quality_enabled"
     private const val HISTORY_FILE = "watch_history.json"
     private const val FAVORITES_FILE = "favorite_channels.json"
     private const val OFFLINE_FILE = "offline_videos.json"
@@ -37,6 +38,9 @@ object TubeStorageRepository {
 
     private val _backgroundPlaybackEnabled = MutableStateFlow(true)
     val backgroundPlaybackEnabled: StateFlow<Boolean> = _backgroundPlaybackEnabled.asStateFlow()
+
+    private val _autoQualityEnabled = MutableStateFlow(true)
+    val autoQualityEnabled: StateFlow<Boolean> = _autoQualityEnabled.asStateFlow()
 
     private val _watchHistory = MutableStateFlow<List<WatchHistoryEntry>>(emptyList())
     val watchHistory: StateFlow<List<WatchHistoryEntry>> = _watchHistory.asStateFlow()
@@ -54,6 +58,7 @@ object TubeStorageRepository {
         appContext = app
         prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _backgroundPlaybackEnabled.value = prefs.getBoolean(KEY_BG_PLAYBACK, true)
+        _autoQualityEnabled.value = prefs.getBoolean(KEY_AUTO_QUALITY, true)
 
         loadHistoryFromDisk()
         loadFavoritesFromDisk()
@@ -64,6 +69,13 @@ object TubeStorageRepository {
         _backgroundPlaybackEnabled.value = enabled
         if (::prefs.isInitialized) {
             prefs.edit().putBoolean(KEY_BG_PLAYBACK, enabled).apply()
+        }
+    }
+
+    fun setAutoQualityEnabled(enabled: Boolean) {
+        _autoQualityEnabled.value = enabled
+        if (::prefs.isInitialized) {
+            prefs.edit().putBoolean(KEY_AUTO_QUALITY, enabled).apply()
         }
     }
 
@@ -108,7 +120,10 @@ object TubeStorageRepository {
     }
 
     fun getResumePositionMs(url: String): Long {
-        val entry = _watchHistory.value.firstOrNull { it.url == url } ?: return 0L
+        val targetId = extractYouTubeVideoId(url)
+        val entry = _watchHistory.value.firstOrNull {
+            it.url == url || (targetId != null && extractYouTubeVideoId(it.url) == targetId)
+        } ?: return 0L
         if (entry.lastPositionMs < 3_000L) return 0L
         // If user already finished within last 10 seconds of the video, restart from 0
         val totalMs = entry.durationSeconds * 1000L
@@ -116,6 +131,14 @@ object TubeStorageRepository {
             return 0L
         }
         return entry.lastPositionMs
+    }
+
+    internal fun extractYouTubeVideoId(url: String): String? {
+        if (url.isBlank()) return null
+        val watchMatch = Regex("[?&]v=([A-Za-z0-9_-]{11})").find(url)
+        if (watchMatch != null) return watchMatch.groupValues[1]
+        val shortMatch = Regex("(?:youtu\\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})").find(url)
+        return shortMatch?.groupValues?.get(1)
     }
 
     fun getProgressFraction(url: String): Float {

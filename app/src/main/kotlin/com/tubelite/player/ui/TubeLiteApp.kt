@@ -44,6 +44,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.tubelite.player.data.OfflineVideoItem
+import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
 import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.data.YtVideoItem
@@ -87,11 +88,13 @@ fun TubeLiteApp() {
     var offlineItem by remember { mutableStateOf<OfflineVideoItem?>(null) }
     var isLoadingWatch by remember { mutableStateOf(false) }
     var watchError by remember { mutableStateOf<String?>(null) }
-    var selectedQualityIndex by remember { mutableIntStateOf(0) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
 
     val nowPlaying by TubePlaybackService.nowPlaying.collectAsState()
     val isPlaying by TubePlaybackService.isPlaying.collectAsState()
+    val activeQualityIndex by TubePlaybackService.activeQualityIndex.collectAsState()
+    val estimatedBandwidthMbps by TubePlaybackService.estimatedBandwidthMbps.collectAsState()
+    val autoQualityEnabled by TubeStorageRepository.autoQualityEnabled.collectAsState()
 
     // Request notification permission once on Android 13+ for lockscreen media controls
     val notifLauncher = rememberLauncherForActivityResult(
@@ -144,12 +147,10 @@ fun TubeLiteApp() {
             val res = YouTubeExtractorService.extractPlaybackDetails(video.url)
             res.onSuccess { details ->
                 onlineDetails = details
-                selectedQualityIndex = details.defaultQualityIndex
-                val q = details.qualities[details.defaultQualityIndex]
                 TubePlaybackService.playOnline(
                     context = context,
                     details = details,
-                    quality = q,
+                    manualQualityIndex = null,
                     speed = playbackSpeed
                 )
             }.onFailure { err ->
@@ -231,17 +232,27 @@ fun TubeLiteApp() {
                 offlineItem = offlineItem,
                 isLoading = isLoadingWatch,
                 loadError = watchError,
-                selectedQualityIndex = selectedQualityIndex,
+                selectedQualityIndex = activeQualityIndex,
+                autoQualityEnabled = autoQualityEnabled,
+                estimatedBandwidthMbps = estimatedBandwidthMbps,
                 playbackSpeed = playbackSpeed,
                 isFullscreen = isFullscreen,
                 onFullscreenChange = { isFullscreen = it },
-                onSelectQuality = { idx, q: YtQualityOption ->
-                    selectedQualityIndex = idx
+                onSelectAutoQuality = {
                     onlineDetails?.let { d ->
-                        TubePlaybackService.playOnline(
+                        TubePlaybackService.enableAutoQualityAndRefresh(
                             context = context,
                             details = d,
-                            quality = q,
+                            speed = playbackSpeed
+                        )
+                    }
+                },
+                onSelectQuality = { idx, _: YtQualityOption ->
+                    onlineDetails?.let { d ->
+                        TubePlaybackService.selectManualQuality(
+                            context = context,
+                            details = d,
+                            qualityIndex = idx,
                             speed = playbackSpeed
                         )
                     }

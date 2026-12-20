@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
@@ -26,6 +27,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -34,7 +36,6 @@ import com.tubelite.player.MainActivity
 import com.tubelite.player.data.OfflineVideoItem
 import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.YtPlaybackDetails
-import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.youtube.NewPipeOkHttpDownloader
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,17 +56,30 @@ data class NowPlayingMeta(
 
 /**
  * Optimized Media3 MediaSessionService:
- * - HTTP/2 OkHttpDataSource + 4MB chunked range reader prevents YouTube bandwidth throttling
- * - Tuned DefaultLoadControl (1s fast start, 15s-35s smooth buffer, 5s back-buffer)
+ * - Direct HTTP/2 OkHttpDataSource preserves exact Content-Length & byte-range seeking (fixes history resume Source error!)
+ * - Real-time DefaultBandwidthMeter + ConnectivityManager picks highest smooth quality automatically (1080p/720p priority)
+ * - Automatic stream fallback on playback error and smooth step-down on repeated rebuffering while keeping exact resume position
  * - Automatically disables TRACK_TYPE_VIDEO when app is backgrounded/screen-off (~80% battery & data savings!)
- * - Saves watch progress asynchronously off the Main thread (zero frame drops!)
+ * - Saves watch progress asynchronously off the Main thread (only after media reaches STATE_READY so failed loads never erase bookmarks)
  */
 @OptIn(UnstableApi::class)
 class TubePlaybackService : MediaSessionService() {
 
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var bandwidthMeter: DefaultBandwidthMeter? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Active online playback & automatic recovery / adaptive quality state
+    private var currentOnlineDetails: YtPlaybackDetails? = null
+    private var currentQualityIndex: Int = 0
+    private var currentSpeed: Float = 1.0f
+    private var pendingStartPosMs: Long = 0L
+    private var pendingSeekAfterReadyMs: Long = 0L
+    private var hasReachedReadyForCurrentMedia: Boolean = false
+    private var fallbackAttempts: Int = 0
+    private var hasRealBandwidthSample: Boolean = false
+    private val rebufferTimestampsMs = ArrayDeque<Long>()
 
     private val progressSaver = object : Runnable {
         override fun run() {
@@ -79,6 +93,15 @@ class TubePlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         TubeStorageRepository.init(this)
+
+        val meter = DefaultBandwidthMeter.Builder(this).build()
+        meter.addEventListener(mainHandler) { _, bytesTransferred, bitrateEstimate ->
+            if (bytesTransferred >= 128L * 1024L && bitrateEstimate > 0L) {
+                hasRealBandwidthSample = true
+                _estimatedBandwidthMbps.value = bitrateEstimate / 1_000_000.0
+            }
+        }
+        bandwidthMeter = meter
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -103,6 +126,7 @@ class TubePlaybackService : MediaSessionService() {
 
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
+            .setBandwidthMeter(meter)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -122,8 +146,21 @@ class TubePlaybackService : MediaSessionService() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 _isBuffering.value = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_ENDED) {
-                    saveCurrentWatchProgress()
+                when (playbackState) {
+                    Player.STATE_READY -> {
+                        hasReachedReadyForCurrentMedia = true
+                        if (pendingSeekAfterReadyMs > 0L) {
+                            val target = pendingSeekAfterReadyMs
+                            pendingSeekAfterReadyMs = 0L
+                            player.seekTo(target)
+                        }
+                    }
+                    Player.STATE_BUFFERING -> {
+                        maybeAutoStepDownOnRebuffer(player)
+                    }
+                    Player.STATE_ENDED -> {
+                        saveCurrentWatchProgress()
+                    }
                 }
             }
 
@@ -139,6 +176,9 @@ class TubePlaybackService : MediaSessionService() {
 
             override fun onPlayerError(error: PlaybackException) {
                 _isBuffering.value = false
+                if (tryRecoverFromPlaybackError(player)) {
+                    return
+                }
                 _playerError.value = error.localizedMessage ?: "Lỗi phát luồng video"
             }
         })
@@ -194,6 +234,7 @@ class TubePlaybackService : MediaSessionService() {
         }
         mediaSession = null
         exoPlayer = null
+        bandwidthMeter = null
         super.onDestroy()
     }
 
@@ -209,25 +250,86 @@ class TubePlaybackService : MediaSessionService() {
         }
     }
 
+    internal fun estimateCurrentMbps(): Double {
+        val measuredBps = if (hasRealBandwidthSample) {
+            bandwidthMeter?.bitrateEstimate ?: -1L
+        } else {
+            -1L
+        }
+        val mbps = NetworkQualitySelector.estimateBandwidthMbps(this, measuredBps)
+        _estimatedBandwidthMbps.value = mbps
+        return mbps
+    }
+
     internal fun playOnlineInternal(
         details: YtPlaybackDetails,
-        quality: YtQualityOption,
+        manualQualityIndex: Int?,
         speed: Float,
         forcePositionMs: Long?
     ) {
         val player = exoPlayer ?: return
+        if (details.qualities.isEmpty()) {
+            _playerError.value = "Không có luồng phát khả dụng cho video này."
+            return
+        }
+
         saveCurrentWatchProgress()
         _playerError.value = null
 
-        // Ensure video track is enabled when user actively starts a video in foreground
-        setVideoTrackEnabled(!quality.isAudioOnly)
+        val isSameVideo = _nowPlaying.value?.videoUrl == details.url &&
+            player.mediaItemCount > 0 &&
+            hasReachedReadyForCurrentMedia
 
-        val isSameVideo = _nowPlaying.value?.videoUrl == details.url && player.mediaItemCount > 0
-        val startPosMs = forcePositionMs ?: if (isSameVideo) {
+        val rawStartPosMs = forcePositionMs ?: if (isSameVideo) {
             player.currentPosition.coerceAtLeast(0L)
         } else {
             TubeStorageRepository.getResumePositionMs(details.url)
         }
+        val safeStartPosMs = clampResumePositionMs(rawStartPosMs, details.durationSeconds)
+
+        val chosenIdx = if (manualQualityIndex != null) {
+            manualQualityIndex.coerceIn(0, details.qualities.lastIndex)
+        } else if (TubeStorageRepository.autoQualityEnabled.value) {
+            val mbps = estimateCurrentMbps()
+            NetworkQualitySelector.pickBestIndexForBandwidth(details.qualities, mbps)
+        } else {
+            details.defaultQualityIndex.coerceIn(0, details.qualities.lastIndex)
+        }
+
+        fallbackAttempts = 0
+        rebufferTimestampsMs.clear()
+        pendingSeekAfterReadyMs = 0L
+
+        loadOnlineStream(
+            details = details,
+            qualityIndex = chosenIdx,
+            speed = speed,
+            startPosMs = safeStartPosMs,
+            seekAfterReadyMs = 0L
+        )
+    }
+
+    private fun loadOnlineStream(
+        details: YtPlaybackDetails,
+        qualityIndex: Int,
+        speed: Float,
+        startPosMs: Long,
+        seekAfterReadyMs: Long
+    ) {
+        val player = exoPlayer ?: return
+        val safeIdx = qualityIndex.coerceIn(0, details.qualities.lastIndex)
+        val quality = details.qualities[safeIdx]
+
+        currentOnlineDetails = details
+        currentQualityIndex = safeIdx
+        currentSpeed = speed
+        pendingStartPosMs = if (seekAfterReadyMs > 0L) seekAfterReadyMs else startPosMs
+        pendingSeekAfterReadyMs = seekAfterReadyMs
+        hasReachedReadyForCurrentMedia = false
+        _activeQualityIndex.value = safeIdx
+
+        // Ensure video track is enabled when user actively starts a video in foreground
+        setVideoTrackEnabled(!quality.isAudioOnly)
 
         val metadata = MediaMetadata.Builder()
             .setTitle(details.title)
@@ -239,10 +341,13 @@ class TubePlaybackService : MediaSessionService() {
             }
             .build()
 
-        // Reuse pooled HTTP/2 OkHttpClient wrapped in 4MB chunked range reader to prevent YouTube throttling
+        // Direct HTTP/2 OkHttpDataSource with BandwidthMeter TransferListener preserves exact Content-Length
+        // and native byte-range seeking on googlevideo.com (essential for resuming from Watch History!)
         val okHttpFactory = OkHttpDataSource.Factory(YouTubeExtractorService.downloader.client)
             .setUserAgent(NewPipeOkHttpDownloader.USER_AGENT)
-        val chunkedFactory = YouTubeChunkedDataSource.Factory(okHttpFactory)
+            .apply {
+                bandwidthMeter?.transferListener?.let { setTransferListener(it) }
+            }
 
         val videoItem = MediaItem.Builder()
             .setUri(quality.videoUrl)
@@ -252,13 +357,19 @@ class TubePlaybackService : MediaSessionService() {
         val mediaSource = when {
             quality.isHls -> HlsMediaSource.Factory(okHttpFactory).createMediaSource(videoItem)
             !quality.audioUrl.isNullOrBlank() -> {
-                val videoSrc = ProgressiveMediaSource.Factory(chunkedFactory).createMediaSource(videoItem)
-                val audioSrc = ProgressiveMediaSource.Factory(chunkedFactory)
+                val videoSrc = ProgressiveMediaSource.Factory(okHttpFactory).createMediaSource(videoItem)
+                val audioSrc = ProgressiveMediaSource.Factory(okHttpFactory)
                     .createMediaSource(MediaItem.fromUri(quality.audioUrl))
                 // adjustPeriodTimeOffsets = false prevents artificial A/V timestamp resync jitter
                 MergingMediaSource(false, videoSrc, audioSrc)
             }
-            else -> ProgressiveMediaSource.Factory(chunkedFactory).createMediaSource(videoItem)
+            else -> ProgressiveMediaSource.Factory(okHttpFactory).createMediaSource(videoItem)
+        }
+
+        val displayQualityLabel = if (TubeStorageRepository.autoQualityEnabled.value && !quality.isAudioOnly && !quality.isHls) {
+            "Tự động (${quality.label})"
+        } else {
+            quality.label
         }
 
         _nowPlaying.value = NowPlayingMeta(
@@ -268,21 +379,101 @@ class TubePlaybackService : MediaSessionService() {
             channelUrl = details.channelUrl,
             thumbnailUrl = details.thumbnailUrl,
             durationSeconds = details.durationSeconds,
-            qualityLabel = quality.label,
+            qualityLabel = displayQualityLabel,
             isOffline = false
         )
         _isPortraitVideo.value = details.url.contains("/shorts/", ignoreCase = true)
 
         player.playbackParameters = PlaybackParameters(speed)
-        player.setMediaSource(mediaSource, startPosMs)
+        if (startPosMs > 0L) {
+            player.setMediaSource(mediaSource, startPosMs)
+        } else {
+            player.setMediaSource(mediaSource, true)
+        }
         player.prepare()
         player.playWhenReady = true
+    }
+
+    private fun tryRecoverFromPlaybackError(player: ExoPlayer): Boolean {
+        val details = currentOnlineDetails ?: return false
+        val resumePos = if (hasReachedReadyForCurrentMedia) {
+            player.currentPosition.coerceAtLeast(0L)
+        } else {
+            pendingStartPosMs
+        }
+
+        // Attempts 0 & 1: automatically fall back to next lower quality / single-file muxed MP4 at the exact resume position
+        if (fallbackAttempts < 2) {
+            val nextIdx = NetworkQualitySelector.findNextLowerQualityIndex(details.qualities, currentQualityIndex)
+            if (nextIdx != null) {
+                fallbackAttempts++
+                rebufferTimestampsMs.clear()
+                loadOnlineStream(
+                    details = details,
+                    qualityIndex = nextIdx,
+                    speed = currentSpeed,
+                    startPosMs = resumePos,
+                    seekAfterReadyMs = 0L
+                )
+                return true
+            }
+        }
+
+        // Last resort when resuming mid-video failed: open from 0ms first so headers parse cleanly, then seek on STATE_READY
+        if (fallbackAttempts == 2 && resumePos > 0L) {
+            fallbackAttempts++
+            rebufferTimestampsMs.clear()
+            loadOnlineStream(
+                details = details,
+                qualityIndex = currentQualityIndex,
+                speed = currentSpeed,
+                startPosMs = 0L,
+                seekAfterReadyMs = resumePos
+            )
+            return true
+        }
+
+        return false
+    }
+
+    private fun maybeAutoStepDownOnRebuffer(player: ExoPlayer) {
+        if (!hasReachedReadyForCurrentMedia) return
+        if (!player.playWhenReady) return
+        if (!TubeStorageRepository.autoQualityEnabled.value) return
+        val details = currentOnlineDetails ?: return
+
+        val now = SystemClock.elapsedRealtime()
+        rebufferTimestampsMs.addLast(now)
+        while (rebufferTimestampsMs.isNotEmpty() && now - rebufferTimestampsMs.first() > REBUFFER_WINDOW_MS) {
+            rebufferTimestampsMs.removeFirst()
+        }
+
+        if (rebufferTimestampsMs.size >= REBUFFER_STEP_DOWN_THRESHOLD) {
+            val lowerIdx = NetworkQualitySelector.findNextLowerQualityIndex(details.qualities, currentQualityIndex)
+            if (lowerIdx != null) {
+                rebufferTimestampsMs.clear()
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                loadOnlineStream(
+                    details = details,
+                    qualityIndex = lowerIdx,
+                    speed = currentSpeed,
+                    startPosMs = pos,
+                    seekAfterReadyMs = 0L
+                )
+            }
+        }
     }
 
     internal fun playOfflineInternal(item: OfflineVideoItem, speed: Float) {
         val player = exoPlayer ?: return
         saveCurrentWatchProgress()
         _playerError.value = null
+        currentOnlineDetails = null
+        currentSpeed = speed
+        fallbackAttempts = 0
+        pendingSeekAfterReadyMs = 0L
+        hasReachedReadyForCurrentMedia = false
+        rebufferTimestampsMs.clear()
         setVideoTrackEnabled(!item.isAudioOnly)
 
         val file = File(item.filePath)
@@ -291,7 +482,11 @@ class TubePlaybackService : MediaSessionService() {
             return
         }
 
-        val startPosMs = TubeStorageRepository.getResumePositionMs(item.videoUrl)
+        val startPosMs = clampResumePositionMs(
+            TubeStorageRepository.getResumePositionMs(item.videoUrl),
+            item.durationSeconds
+        )
+        pendingStartPosMs = startPosMs
 
         val metadata = MediaMetadata.Builder()
             .setTitle(item.title)
@@ -324,7 +519,11 @@ class TubePlaybackService : MediaSessionService() {
         _isPortraitVideo.value = item.videoUrl.contains("/shorts/", ignoreCase = true)
 
         player.playbackParameters = PlaybackParameters(speed)
-        player.setMediaSource(source, startPosMs)
+        if (startPosMs > 0L) {
+            player.setMediaSource(source, startPosMs)
+        } else {
+            player.setMediaSource(source, true)
+        }
         player.prepare()
         player.playWhenReady = true
     }
@@ -332,6 +531,8 @@ class TubePlaybackService : MediaSessionService() {
     internal fun saveCurrentWatchProgress() {
         val meta = _nowPlaying.value ?: return
         val player = exoPlayer ?: return
+        // Do NOT overwrite an existing bookmark if the stream never finished preparing (e.g., transient error)
+        if (!hasReachedReadyForCurrentMedia) return
         val pos = player.currentPosition.coerceAtLeast(0L)
         val durSec = if (player.duration > 0L && player.duration != C.TIME_UNSET) {
             player.duration / 1000L
@@ -351,6 +552,8 @@ class TubePlaybackService : MediaSessionService() {
 
     companion object {
         private const val PROGRESS_SAVE_INTERVAL_MS = 12_000L
+        private const val REBUFFER_WINDOW_MS = 30_000L
+        private const val REBUFFER_STEP_DOWN_THRESHOLD = 3
 
         @Volatile
         private var serviceInstance: TubePlaybackService? = null
@@ -377,12 +580,31 @@ class TubePlaybackService : MediaSessionService() {
         private val _isPortraitVideo = MutableStateFlow(false)
         val isPortraitVideo: StateFlow<Boolean> = _isPortraitVideo.asStateFlow()
 
+        private val _activeQualityIndex = MutableStateFlow(0)
+        val activeQualityIndex: StateFlow<Int> = _activeQualityIndex.asStateFlow()
+
+        private val _estimatedBandwidthMbps = MutableStateFlow(0.0)
+        val estimatedBandwidthMbps: StateFlow<Double> = _estimatedBandwidthMbps.asStateFlow()
+
         fun isPortraitDimensions(width: Int, height: Int, rotationDegrees: Int): Boolean? {
             if (width <= 0 || height <= 0) return null
             val rotated = rotationDegrees == 90 || rotationDegrees == 270
             val effectiveW = if (rotated) height else width
             val effectiveH = if (rotated) width else height
             return effectiveH > effectiveW
+        }
+
+        /**
+         * Clamps a saved watch-history resume timestamp so ExoPlayer never seeks past the end
+         * of a video or triggers out-of-range byte seeks.
+         */
+        fun clampResumePositionMs(rawPosMs: Long, durationSeconds: Long): Long {
+            if (rawPosMs < 3_000L) return 0L
+            if (durationSeconds > 10L) {
+                val maxSafeMs = (durationSeconds * 1000L - 5_000L).coerceAtLeast(0L)
+                if (rawPosMs >= maxSafeMs) return 0L
+            }
+            return rawPosMs
         }
 
         fun ensureSessionConnected(context: Context) {
@@ -399,23 +621,56 @@ class TubePlaybackService : MediaSessionService() {
             }
         }
 
+        /**
+         * Starts online playback. Pass [manualQualityIndex] = null to use automatic network-speed
+         * quality selection (prioritizing high quality); pass a non-null index for manual override.
+         */
         fun playOnline(
             context: Context,
             details: YtPlaybackDetails,
-            quality: YtQualityOption,
+            manualQualityIndex: Int? = null,
             speed: Float = 1.0f,
             forcePositionMs: Long? = null
         ) {
             ensureSessionConnected(context)
             val svc = serviceInstance
             if (svc != null) {
-                svc.playOnlineInternal(details, quality, speed, forcePositionMs)
+                svc.playOnlineInternal(details, manualQualityIndex, speed, forcePositionMs)
             } else {
-                pendingLoadAction = { it.playOnlineInternal(details, quality, speed, forcePositionMs) }
+                pendingLoadAction = { it.playOnlineInternal(details, manualQualityIndex, speed, forcePositionMs) }
                 runCatching {
                     context.startService(Intent(context, TubePlaybackService::class.java))
                 }
             }
+        }
+
+        fun enableAutoQualityAndRefresh(
+            context: Context,
+            details: YtPlaybackDetails,
+            speed: Float = 1.0f
+        ) {
+            TubeStorageRepository.setAutoQualityEnabled(true)
+            playOnline(
+                context = context,
+                details = details,
+                manualQualityIndex = null,
+                speed = speed
+            )
+        }
+
+        fun selectManualQuality(
+            context: Context,
+            details: YtPlaybackDetails,
+            qualityIndex: Int,
+            speed: Float = 1.0f
+        ) {
+            TubeStorageRepository.setAutoQualityEnabled(false)
+            playOnline(
+                context = context,
+                details = details,
+                manualQualityIndex = qualityIndex,
+                speed = speed
+            )
         }
 
         fun playOffline(context: Context, item: OfflineVideoItem, speed: Float = 1.0f) {
@@ -432,7 +687,9 @@ class TubePlaybackService : MediaSessionService() {
         }
 
         fun setPlaybackSpeed(speed: Float) {
-            serviceInstance?.exoPlayer?.playbackParameters = PlaybackParameters(speed)
+            val svc = serviceInstance ?: return
+            svc.currentSpeed = speed
+            svc.exoPlayer?.playbackParameters = PlaybackParameters(speed)
         }
 
         fun togglePlayPause() {
@@ -448,6 +705,9 @@ class TubePlaybackService : MediaSessionService() {
             val svc = serviceInstance
             svc?.saveCurrentWatchProgress()
             svc?.mainHandler?.removeCallbacks(svc.progressSaver)
+            svc?.currentOnlineDetails = null
+            svc?.hasReachedReadyForCurrentMedia = false
+            svc?.pendingSeekAfterReadyMs = 0L
             svc?.exoPlayer?.run {
                 stop()
                 clearMediaItems()

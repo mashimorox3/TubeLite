@@ -1,9 +1,11 @@
 package com.tubelite.player.youtube
 
+import com.tubelite.player.data.TubeStorageRepository
 import com.tubelite.player.data.WatchHistoryEntry
+import com.tubelite.player.data.YtQualityOption
 import com.tubelite.player.player.DeviceCodecHelper
+import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.TubePlaybackService
-import com.tubelite.player.player.YouTubeChunkedDataSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -48,23 +50,58 @@ class TubeFormattingTest {
     }
 
     @Test
-    fun parsesTotalSizeFromContentRangeHeader() {
-        assertEquals(
-            52428800L,
-            YouTubeChunkedDataSource.parseTotalSizeFromContentRange("bytes 0-4194303/52428800")
-        )
-        assertEquals(
-            -1L,
-            YouTubeChunkedDataSource.parseTotalSizeFromContentRange("bytes 0-100/*")
-        )
-    }
-
-    @Test
     fun detectsPortraitAndLandscapeVideoDimensionsIncludingRotation() {
         assertFalse(TubePlaybackService.isPortraitDimensions(1920, 1080, 0)!!)
         assertTrue(TubePlaybackService.isPortraitDimensions(1080, 1920, 0)!!)
         // 1920x1080 video with 90-degree rotation metadata displays as vertical portrait!
         assertTrue(TubePlaybackService.isPortraitDimensions(1920, 1080, 90)!!)
         assertNull(TubePlaybackService.isPortraitDimensions(0, 0, 0))
+    }
+
+    @Test
+    fun clampsHistoryResumeTimestampSafely() {
+        // Too close to start (< 3s) -> start from 0
+        assertEquals(0L, TubePlaybackService.clampResumePositionMs(2_000L, 600L))
+        // Normal mid-video resume (08:39 on a 4-hour video) -> preserved accurately
+        assertEquals(519_000L, TubePlaybackService.clampResumePositionMs(519_000L, 14_400L))
+        // Past near-end -> restart cleanly from 0 instead of out-of-range seek error
+        assertEquals(0L, TubePlaybackService.clampResumePositionMs(597_000L, 600L))
+        // Unknown duration -> keep saved position
+        assertEquals(519_000L, TubePlaybackService.clampResumePositionMs(519_000L, 0L))
+    }
+
+    @Test
+    fun extractsCanonicalYouTubeVideoIdAcrossUrlFormats() {
+        assertEquals("dQw4w9WgXcQ", TubeStorageRepository.extractYouTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", TubeStorageRepository.extractYouTubeVideoId("https://youtu.be/dQw4w9WgXcQ?t=42"))
+        assertEquals("dQw4w9WgXcQ", TubeStorageRepository.extractYouTubeVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ"))
+        assertNull(TubeStorageRepository.extractYouTubeVideoId("https://example.com/video"))
+    }
+
+    @Test
+    fun selectsHighestSmoothQualityForNetworkSpeedAndStepsDownCleanly() {
+        val qualities = listOf(
+            YtQualityOption("a1080", "1080p", 1080, "v1080", "a"),
+            YtQualityOption("a720", "720p", 720, "v720", "a"),
+            YtQualityOption("a480", "480p", 480, "v480", "a"),
+            YtQualityOption("m360", "360p", 360, "v360", null),
+            YtQualityOption("audio", "Chỉ âm thanh", 0, "a", null, isAudioOnly = true)
+        )
+
+        // Prioritizes 1080p on good Wi-Fi/5G (>= 5.5 Mbps)
+        assertEquals(0, NetworkQualitySelector.pickBestIndexForBandwidth(qualities, 12.0))
+        assertEquals(0, NetworkQualitySelector.pickBestIndexForBandwidth(qualities, 5.5))
+        // 720p on steady 4G (>= 2.5 Mbps)
+        assertEquals(1, NetworkQualitySelector.pickBestIndexForBandwidth(qualities, 3.2))
+        // 480p on moderate link (>= 1.2 Mbps)
+        assertEquals(2, NetworkQualitySelector.pickBestIndexForBandwidth(qualities, 1.5))
+        // 360p on slow link (< 1.2 Mbps)
+        assertEquals(3, NetworkQualitySelector.pickBestIndexForBandwidth(qualities, 0.7))
+
+        // Step-down chain: 1080p -> 720p -> 480p -> 360p (muxed) -> null
+        assertEquals(1, NetworkQualitySelector.findNextLowerQualityIndex(qualities, 0))
+        assertEquals(2, NetworkQualitySelector.findNextLowerQualityIndex(qualities, 1))
+        assertEquals(3, NetworkQualitySelector.findNextLowerQualityIndex(qualities, 2))
+        assertNull(NetworkQualitySelector.findNextLowerQualityIndex(qualities, 3))
     }
 }
