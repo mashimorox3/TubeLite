@@ -1,5 +1,7 @@
 package com.tubelite.player.ui.history
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +28,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -44,12 +50,16 @@ import com.tubelite.player.youtube.YouTubeExtractorService
 @Composable
 fun WatchHistoryScreen(
     onOpenVideo: (YtVideoItem) -> Unit,
+    onOpenPrivateVault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val history by TubeStorageRepository.watchHistory.collectAsState()
     val bgPlayback by TubeStorageRepository.backgroundPlaybackEnabled.collectAsState()
     val cachedVideos by SmartWifiCacheManager.cachedVideos.collectAsState()
     val cacheBytes = cachedVideos.sumOf { it.fileSizeBytes }
+
+    var secretTapCount by remember { mutableIntStateOf(0) }
+    var lastSecretTapMs by remember { mutableLongStateOf(0L) }
 
     Column(
         modifier = modifier
@@ -76,7 +86,23 @@ fun WatchHistoryScreen(
                         text = "v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = TubeEmerald
+                        color = TubeEmerald,
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastSecretTapMs > 2_500L) {
+                                secretTapCount = 1
+                            } else {
+                                secretTapCount++
+                            }
+                            lastSecretTapMs = now
+                            if (secretTapCount >= 5) {
+                                secretTapCount = 0
+                                onOpenPrivateVault()
+                            }
+                        }
                     )
                 }
                 Text(

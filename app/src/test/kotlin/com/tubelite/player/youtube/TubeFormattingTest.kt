@@ -14,6 +14,7 @@ import com.tubelite.player.player.NetworkQualitySelector
 import com.tubelite.player.player.SmartNetworkLoadControl
 import com.tubelite.player.player.TubePlaybackService
 import com.tubelite.player.player.shouldKeepScreenAwake
+import com.tubelite.player.ui.vault.PrivateVaultFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -231,5 +232,20 @@ class TubeFormattingTest {
         assertTrue(AudioEnhancementEngine.interpolateGainForFrequencyHz(60, bassProfile) >= 400)
         assertTrue(AudioEnhancementEngine.interpolateGainForFrequencyHz(60, voiceProfile) < 0)
         assertTrue(AudioEnhancementEngine.interpolateGainForFrequencyHz(3000, voiceProfile) > 250)
+    }
+
+    @Test
+    fun filtersPrivateVaultAdsAndMatchesSecretTriggers() {
+        assertTrue(PrivateVaultFilter.isSecretTrigger("#ph"))
+        assertTrue(PrivateVaultFilter.isSecretTrigger("  #PH "))
+        assertFalse(PrivateVaultFilter.isSecretTrigger("nhạc trẻ"))
+
+        assertTrue(PrivateVaultFilter.isAllowedNavigationHost("www.pornhub.com"))
+        assertTrue(PrivateVaultFilter.isAllowedNavigationHost("rt.pornhub.com"))
+        assertFalse(PrivateVaultFilter.isAllowedNavigationHost("ads.trafficjunky.net"))
+
+        assertTrue(PrivateVaultFilter.isBlockedAdUrl("https://ads.trafficjunky.net/banner.js"))
+        assertTrue(PrivateVaultFilter.isBlockedAdUrl("https://syndication.exoclick.com/pop"))
+        assertFalse(PrivateVaultFilter.isBlockedAdUrl("https://www.pornhub.com/view_video.php?viewkey=123"))
     }
 }

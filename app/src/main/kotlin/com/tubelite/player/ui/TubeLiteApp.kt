@@ -76,6 +76,7 @@ import com.tubelite.player.ui.history.WatchHistoryScreen
 import com.tubelite.player.ui.home.HomeFeedScreen
 import com.tubelite.player.ui.offline.OfflineDownloadsScreen
 import com.tubelite.player.ui.shorts.ShortsFeedScreen
+import com.tubelite.player.ui.vault.PrivateVaultScreen
 import com.tubelite.player.ui.watch.WatchVideoScreen
 import com.tubelite.player.youtube.YouTubeExtractorService
 import kotlinx.coroutines.launch
@@ -105,6 +106,7 @@ fun TubeLiteApp() {
     // Shared Watch screen state (persists seamlessly when minimized to MiniPlayer!)
     var isWatchScreenOpen by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
+    var isPrivateVaultOpen by remember { mutableStateOf(false) }
     var currentVideoUrl by remember { mutableStateOf<String?>(null) }
     var onlineDetails by remember { mutableStateOf<YtPlaybackDetails?>(null) }
     var offlineItem by remember { mutableStateOf<OfflineVideoItem?>(null) }
@@ -138,17 +140,30 @@ fun TubeLiteApp() {
         }
     }
 
-    // Save watch progress & cut video decoding when backgrounded; re-enable video smoothly on foreground!
+    // Save watch progress & cut video decoding when backgrounded; auto-hide & wipe private mode on lock!
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> TubePlaybackService.onAppBackgrounded()
+                Lifecycle.Event.ON_STOP -> {
+                    if (isPrivateVaultOpen) {
+                        isPrivateVaultOpen = false
+                    }
+                    TubePlaybackService.onAppBackgrounded()
+                }
                 Lifecycle.Event.ON_START -> TubePlaybackService.onAppForegrounded()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun openPrivateVault() {
+        TubePlaybackService.pauseIfShortMode()
+        TubePlaybackService.activePlayer.value?.pause()
+        isWatchScreenOpen = false
+        isFullscreen = false
+        isPrivateVaultOpen = true
     }
 
     fun openOfflineVideo(item: OfflineVideoItem) {
@@ -201,15 +216,15 @@ fun TubeLiteApp() {
         }
     }
 
-    val showBottomBar = !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
+    val showBottomBar = !isPrivateVaultOpen && !isWatchScreenOpen && !isFullscreen && (selectedTab != 0 || homeBarsVisible)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
             Column {
-                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on Shorts tab)
+                // Show persistent swipe-to-dismiss Mini-Player when playing in background (hidden on Shorts/Private mode)
                 val activeMeta = nowPlaying
-                if (!isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
+                if (!isPrivateVaultOpen && !isWatchScreenOpen && !isFullscreen && selectedTab != 1 && activeMeta != null) {
                     key(activeMeta.videoUrl) {
                         MiniPlayerBar(
                             meta = activeMeta,
@@ -319,7 +334,12 @@ fun TubeLiteApp() {
                 .padding(innerPadding)
         }
 
-        if (isWatchScreenOpen) {
+        if (isPrivateVaultOpen) {
+            PrivateVaultScreen(
+                onExitAndWipe = { isPrivateVaultOpen = false },
+                modifier = contentModifier
+            )
+        } else if (isWatchScreenOpen) {
             WatchVideoScreen(
                 onlineDetails = onlineDetails,
                 offlineItem = offlineItem,
@@ -372,6 +392,7 @@ fun TubeLiteApp() {
                     onBarsVisibleChange = { homeBarsVisible = it },
                     onOpenVideo = { openOnlineVideo(it) },
                     onOpenSettingsTab = { selectedTab = 4 },
+                    onOpenPrivateVault = { openPrivateVault() },
                     modifier = contentModifier
                 )
                 1 -> ShortsFeedScreen(
@@ -391,6 +412,7 @@ fun TubeLiteApp() {
                 )
                 4 -> WatchHistoryScreen(
                     onOpenVideo = { openOnlineVideo(it) },
+                    onOpenPrivateVault = { openPrivateVault() },
                     modifier = contentModifier
                 )
             }
